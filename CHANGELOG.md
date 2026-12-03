@@ -593,6 +593,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- On io_uring, `connect_unix(path).timeout(d)` to a listener whose backlog
+  is full retries the connect until `d` runs out, with waits from 50 µs
+  doubling to 10 ms, and then resolves `TimedOut`; it succeeds if the
+  listener accepts within `d`. Before, it resolved `WouldBlock` (`EAGAIN`)
+  at once and the timeout never came into play. Without a timeout it still
+  resolves `WouldBlock` at once. TCP connects are unchanged.
 - **Breaking:** On Linux, the default worker count, `physical_core_count()`
   and worker pinning count only the CPUs in the process's affinity mask (the
   main thread's), which `taskset <command>`, a cpuset cgroup
