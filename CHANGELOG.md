@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `UdpSendHalf::take_error` and `UdpSocket::take_error` return and clear a
+  UDP socket's pending send error, as `std::net::UdpSocket::take_error`
+  does. On io_uring it is the first error a send completed with since the
+  last report (see Changed); on mio it is the socket's `SO_ERROR`, which
+  the worker's receive on the socket usually takes first, so there it
+  usually returns `Ok(None)`.
+
 - The `ringkern` feature: on Hermit, positional reads and writes (file and
   direct I/O on the mio backend's disk-I/O pool) use the `sys_pread` and
   `sys_pwrite` calls of Ringkern, a Hermit fork, instead of a seek and a
@@ -598,6 +605,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   atomic refcount operations per GET reply. No mio run has measured it.
 
 ### Changed
+
+- On io_uring, a UDP send that fails in the kernel is now reported to the
+  caller. `send_to` returns when the send is submitted, so the error comes
+  from a later call and is not tied to a datagram: the socket keeps the
+  first such error since the last report, and its next `send_to` or
+  `send_to_gso` returns it as `UdpSendError::Io` without sending its own
+  datagram, or `take_error` returns it. Either clears it. Before, the
+  error only moved `ringline/udp` `op=send_errors`. A connected send that
+  is resent after an `ECONNREFUSED` (#1063) reports only the resend's
+  failure. On mio `send_to` still returns its own send's error.
+
+- On io_uring, `ringline/udp` `op=datagrams_sent` counts a UDP send when it
+  completes without error; it counted every send at submission, including
+  ones that then failed. On mio it still counts at the call, for a send
+  that succeeded.
+
+- On io_uring, `send_to` and `send_to_gso` refuse a payload longer than a
+  UDP datagram can carry (65,507 bytes to an IPv4 peer, 65,527 to IPv6)
+  with `UdpSendError::Io` of `EMSGSIZE`. Before, such a payload was
+  refused with `InvalidInput` when it was larger than
+  `send_copy_slot_size`, and otherwise submitted and failed in the kernel.
 
 - **Breaking:** `bind_unix` no longer replaces the socket of a live server.
   It connects to an existing socket file first, removes the file only when
@@ -1797,6 +1825,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and on TLS or mio it sent nothing.
 
 ### Fixed
+
+- On io_uring, worker exit did not wait for UDP sends in the kernel or
+  cancel a UDP socket's multishot receive: it could free the send copy
+  pool, the send slots' `msghdr`s and the receive's provided buffer ring
+  while the kernel could still use them. Exit now cancels every request on
+  each UDP socket and waits for their completions, within the existing
+  10 s shutdown bound, after which what is still in flight is leaked
+  instead of freed.
+
+- On io_uring, a failed `setsockopt(SO_REUSEPORT)` on a UDP socket bound to
+  a fixed port was ignored, so a second worker's bind of the port failed
+  with `EADDRINUSE` instead of the first error. Setup now returns the
+  error, as on mio.
 
 - On io_uring, `UdpSocket::send_ready` resolved while the send copy pool had
   no free slot, so the `send_to` that followed returned `PoolExhausted`. It

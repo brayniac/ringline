@@ -11,20 +11,28 @@
 //! higher number. It asserts nothing about the order; it prints one line
 //! starting `udp-send-order:` for the experiment to collect.
 //!
-//! The send buffer only fills when something holds the sent skbs. On
-//! loopback with the default `noqueue` qdisc, `loopback_xmit` orphans each
-//! skb at transmit, so the sender's memory is released at once and no send
-//! waits. Run it with a FIFO qdisc that holds packets, as root:
+//! The send buffer only fills when something holds the sent skbs charged
+//! to the socket. On loopback with the default `noqueue` qdisc,
+//! `loopback_xmit` orphans each skb at transmit, so no send waits. `netem`
+//! with a delay does not help: it orphans the skb at enqueue
+//! (`skb_orphan_partial`). `tbf` holds skbs without orphaning them, so the
+//! socket's send buffer fills and sends wait for room. Run it as root:
 //!
 //! ```text
-//! tc qdisc add dev lo root netem delay 1ms limit 100000
+//! tc qdisc add dev lo root tbf rate 2gbit burst 64kb limit 8mb
 //! UDP_SEND_ORDER_COUNT=200000 cargo test -p ringline --test udp_send_order -- --ignored --nocapture
 //! ```
 //!
-//! `netem` with a fixed delay and no jitter releases packets in the order
-//! they were enqueued, so any inversion was made before the qdisc. The
-//! `waits` count in the output is how many times every send slot was in
-//! flight (`PoolExhausted`), which shows sends were held in the kernel.
+//! A qdisc dequeued from a timer can hand packets to loopback's receive on
+//! another CPU, and two CPUs' backlogs can reorder them after the send path.
+//! `UDP_SEND_ORDER_STD=1` sends the same datagrams from one thread with
+//! blocking `std` sends, which leave the socket in order, as the control for
+//! that: inversions it shows were made after the send path. Running both
+//! under `taskset -c 0` keeps everything on one CPU.
+//!
+//! The `waits` count in the output is how many times every send slot was in
+//! flight (`PoolExhausted`); it happens without a qdisc too. That sends were
+//! held for room shows in `elapsed_ms`, which the qdisc's rate then bounds.
 
 use std::future::Future;
 use std::net::{SocketAddr, UdpSocket};
@@ -121,6 +129,31 @@ fn udp_send_order_with_a_full_send_buffer() {
         .unwrap();
     *PEER.lock().unwrap() = Some(rx.local_addr().unwrap());
 
+    if std::env::var_os("UDP_SEND_ORDER_STD").is_some() {
+        let peer = rx.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let mut buf = [0u8; PAYLOAD];
+            for seq in 0..count {
+                buf[..8].copy_from_slice(&seq.to_le_bytes());
+                while tx.send_to(&buf, peer).is_err() {
+                    ERRORS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            DONE.store(true, Ordering::SeqCst);
+        });
+        let (received, inversions, max_displacement, elapsed) = receive(&rx);
+        report(
+            "std",
+            count,
+            received,
+            inversions,
+            max_displacement,
+            elapsed,
+        );
+        return;
+    }
+
     let config = ConfigBuilder::new()
         .workers(1)
         .pin_to_core(false)
@@ -135,6 +168,24 @@ fn udp_send_order_with_a_full_send_buffer() {
         .launch::<Sender>()
         .expect("launch");
 
+    let (received, inversions, max_displacement, elapsed) = receive(&rx);
+    runtime.shutdown();
+    common::join_workers(&runtime, handles);
+    report(
+        "ringline",
+        count,
+        received,
+        inversions,
+        max_displacement,
+        elapsed,
+    );
+    assert!(DONE.load(Ordering::SeqCst), "the sender did not finish");
+}
+
+/// Read datagrams until the sender is done and the socket is quiet. Returns
+/// the count received, the inversions (a datagram arriving after one with a
+/// higher number), the largest such gap, and the time taken.
+fn receive(rx: &UdpSocket) -> (u64, u64, u64, Duration) {
     let start = Instant::now();
     let mut received = 0u64;
     let mut inversions = 0u64;
@@ -160,14 +211,23 @@ fn udp_send_order_with_a_full_send_buffer() {
             Err(_) => {}
         }
     }
-    runtime.shutdown();
-    common::join_workers(&runtime, handles);
+    (received, inversions, max_displacement, start.elapsed())
+}
+
+fn report(
+    sender: &str,
+    count: u64,
+    received: u64,
+    inversions: u64,
+    max_displacement: u64,
+    elapsed: Duration,
+) {
     println!(
-        "udp-send-order: sent={count} received={received} inversions={inversions} \
+        "udp-send-order: sender={sender} sent={count} received={received} inversions={inversions} \
          max_displacement={max_displacement} waits={} send_errors={} elapsed_ms={}",
         WAITS.load(Ordering::Relaxed),
         ERRORS.load(Ordering::Relaxed),
-        start.elapsed().as_millis()
+        elapsed.as_millis()
     );
     assert!(DONE.load(Ordering::SeqCst), "the sender did not finish");
 }
