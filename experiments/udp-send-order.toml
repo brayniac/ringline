@@ -1,0 +1,108 @@
+# RINGLINE-18, L14: arrival order of UDP sends from one io_uring socket
+# whose send buffer is full. Runs tests/udp_send_order.rs (ignored by
+# default) {runs} times with a FIFO netem delay qdisc on lo, which holds the
+# sent skbs so the socket's send buffer fills and sends wait in the kernel,
+# and {control_runs} control runs without it. Each run prints one
+# `udp-send-order:` line. waits counts PoolExhausted (every send slot in
+# flight), which also happens without the qdisc; that sends were held for
+# room shows in elapsed_ms: with the qdisc the send buffer (about 212 KiB by
+# default, about 90 skbs of 1200 bytes) limits throughput to one buffer per
+# 1 ms. Prediction: control runs show inversions=0. With the qdisc, any
+# inversion was made before the qdisc (netem with a fixed delay keeps enqueue
+# order), so in the send path.
+#
+#   git diff <merge-base>..HEAD > change.patch
+#   systemslab submit experiments/udp-send-order.toml --context "$CTX" \
+#     -p ref=<merge-base on {repo}> -p patch_artifact=<artifact id> -p image=...
+
+name = "udp send order on {image}"
+
+[params]
+image = "debian-13-6.12"
+ref = "ece6f6a9"
+repo = "https://github.com/brayniac/ringline"
+patch_artifact = "set-me"
+runs = "20"
+control_runs = "3"
+count = "200000"
+
+[[jobs]]
+name = "vm"
+tags = ["validation"]
+
+[[jobs.steps]]
+uses = "anvil-vm"
+
+[jobs.steps.with]
+shape = "z4.c"
+image = "{image}"
+slots = 1
+memory_gib = 16
+ports = 0
+gpu = false
+boot_timeout = 600
+payload_timeout = 3600
+upload = false
+inputs = [{ artifact = "{patch_artifact}", name = "change.patch", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/run.log", "/home/anvil/order.out"]
+payload = '''
+set -o pipefail
+echo 1 > /home/anvil/status
+{
+  cat /etc/anvil-instance.json 2>/dev/null; echo
+  echo "== guest =="; uname -r; nproc; grep PRETTY /etc/os-release
+  if ! command -v cc >/dev/null || ! command -v git >/dev/null; then
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git curl >/dev/null
+  fi
+  if ! command -v cargo >/dev/null; then
+    curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal -c clippy
+    . "$HOME/.cargo/env"
+  fi
+  rustup component add clippy >/dev/null 2>&1
+  rustc -V
+  sysctl kernel.io_uring_disabled 2>/dev/null
+  # A test binary needs a generous RLIMIT_NOFILE, and on kernels that charge
+  # rings to RLIMIT_MEMLOCK the default 8 MiB is too low (CLAUDE.md). This
+  # group is a subshell of the pipeline, so raise its limits, not $$.
+  sudo prlimit --pid $BASHPID --memlock=unlimited:unlimited --nofile=65536:65536 || exit 1
+  ulimit -n; ulimit -l
+  git clone -q {repo} "$HOME/src" || { echo "CLONE FAILED"; exit 1; }
+  cd "$HOME/src" && git checkout -q {ref} || { echo "CHECKOUT FAILED"; exit 1; }
+  git log --oneline -1
+  sha256sum /home/anvil/change.patch
+  if [ -s /home/anvil/change.patch ]; then
+    git apply /home/anvil/change.patch || { echo "PATCH FAILED"; exit 1; }
+  fi
+  git status --short
+  # A mio build would not run the code under test.
+  cargo build --locked -q -p ringline-bench --bin bench-server || { echo "BUILD FAILED"; exit 1; }
+  backend=$(./target/debug/bench-server --print-backend)
+  echo "backend=$backend"
+  [ "$backend" = "io_uring" ] || { echo "BACKEND MISMATCH"; exit 1; }
+
+  if ! command -v tc >/dev/null; then
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq iproute2 >/dev/null
+  fi
+  sudo modprobe sch_netem 2>&1 || echo "modprobe sch_netem failed (may be built in)"
+  cargo test --locked -q -p ringline --test udp_send_order --no-run 2>&1 | tail -3
+  tc qdisc show dev lo
+  : > /home/anvil/order.out
+  for i in $(seq {control_runs}); do
+    UDP_SEND_ORDER_COUNT={count} cargo test --locked -q -p ringline --test udp_send_order -- --ignored --nocapture 2>&1 \
+      | grep -E "udp-send-order:|panicked|FAILED" | sed "s/^/control run=$i /" | tee -a /home/anvil/order.out
+  done
+  sudo tc qdisc add dev lo root netem delay 1ms limit 100000 || { echo "TC FAILED"; exit 1; }
+  tc qdisc show dev lo
+  for i in $(seq {runs}); do
+    UDP_SEND_ORDER_COUNT={count} cargo test --locked -q -p ringline --test udp_send_order -- --ignored --nocapture 2>&1 \
+      | grep -E "udp-send-order:|panicked|FAILED" | sed "s/^/netem run=$i /" | tee -a /home/anvil/order.out
+  done
+  tc -s qdisc show dev lo
+  sudo tc qdisc del dev lo root
+  n=$(grep -c "netem run=.*udp-send-order:" /home/anvil/order.out)
+  echo "RESULT netem_runs_reported=$n"
+  [ "$n" -eq {runs} ] && echo 0 > /home/anvil/status
+} 2>&1 | tee /home/anvil/run.log
+exit "$(cat /home/anvil/status)"
+'''
