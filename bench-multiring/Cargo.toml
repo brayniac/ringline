@@ -1,0 +1,47 @@
+# The tokio-multiring arms of the cache and echo benchmarks.
+#
+# tokio-multiring needs a patched tokio (`[patch.crates-io]` below), and a
+# patch applies to a whole workspace. This package is therefore a workspace
+# of its own with its own Cargo.lock, and the root Cargo.toml excludes it, so
+# nothing here reaches ringline's Cargo.lock. Build it from this directory:
+# `.cargo/config.toml` here sets `--cfg tokio_unstable`, which the fork's
+# worker-local feature needs, and cargo reads it only when run from here.
+[package]
+name = "bench-multiring"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "cachebench and echo servers on tokio-multiring: tokio's multi-thread scheduler with one io_uring per worker"
+
+[workspace]
+
+[[bin]]
+name = "cachebench-multiring"
+path = "src/bin/cachebench-multiring.rs"
+
+[[bin]]
+name = "echo-multiring"
+path = "src/bin/echo-multiring.rs"
+
+[dependencies]
+# Shared with the servers in ringline's workspace, by path.
+cachebench-core = { path = "../cachebench/core" }
+clap = { version = "4", features = ["derive"] }
+tokio-multiring = { git = "https://github.com/tokio-multiring/tokio-multiring", rev = "318d75c97c8a04f79aafe3a0c54e2baf3f29d6e1" }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros"] }
+bytes = "1.10"
+socket2 = "0.6"
+libc = "0.2"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+parking_lot = "0.12"
+# The version ringline-tls 0.1.2 is based on, as in cachebench-core.
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
+rcgen = "0.13"
+
+[patch.crates-io]
+tokio = { git = "https://github.com/tokio-multiring/tokio", branch = "io-reactor-wl" }
+
+# No [profile.release]: the same release profile as ringline's workspace,
+# which sets none. To build both with symbols, set
+# CARGO_PROFILE_RELEASE_DEBUG=1 for both builds.

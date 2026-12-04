@@ -1,0 +1,141 @@
+# One cachebench arm: a server in a hv02 guest, cachebench-check and then
+# cachecannon in a hv01 guest. Every axis is a parameter; a study is one
+# context with one experiment per arm (smoke-arms.json is phase 1's).
+#
+# Staged on the context: bins.tgz from build.toml (renamed to {bins}), and
+# the scripts beside this file as {rack} (tar czf rack.tgz -C experiments
+# cachebench).
+#
+# The client job's verdict (status) is 0 only if cachebench-check passed and
+# cachecannon reported no errors, no failed connections and some responses.
+name = "cachebench-arm"
+
+[params]
+runtime = "ringline"     # ringline | tokio | tokio-pc | tokio-uring | multiring
+polled = "0"             # multiring only: polled disk rings
+tls = "0"
+tier = "memory"          # memory | disk
+value = "4096"
+keys = "1000000"
+ram = "8G"
+disk_size = "256G"
+zero_copy = "1"          # disk-tier GETs only, plaintext only
+workers = "4"
+conns = "128"
+pipeline = "1"
+threads = "16"
+get = "90"
+set = "10"
+warmup = "5s"
+duration = "20s"
+budget_gb = "64"
+check = "1"              # run cachebench-check before the load
+rack = "rack-1.tgz"
+bins = "bins-1.tgz"
+image = "debian-13-7.1"
+server_ip = "172.31.0.1"
+client_ip = "172.31.0.2"
+done_port = "9099"
+label = ""
+
+[[jobs]]
+name = "server"
+tags = ["z1.baremetal", "nvme:990pro-2tb"]
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+[jobs.steps.with]
+name = "{bins}"
+path = "bins.tgz"
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+[jobs.steps.with]
+name = "{rack}"
+path = "rack.tgz"
+
+[[jobs.steps]]
+uses = "anvil-vm"
+background = true
+[jobs.steps.with]
+shape = "z1.c"
+image = "{image}"
+gpu = false
+pci_roles = ["990pro-2tb"]
+packages = ["nvme-cli"]
+boot_timeout = 600
+payload_timeout = 3600
+inputs = [
+  { src = "bins.tgz", dest = "/home/anvil" },
+  { src = "rack.tgz", dest = "/home/anvil" },
+]
+artifacts = ["/tmp/job/setup.log", "/tmp/job/server.log"]
+upload = true
+payload = '''
+cd ~ && tar xzf bins.tgz && mkdir -p rack && tar xzf rack.tgz -C rack
+export RUNTIME={runtime} POLLED={polled} TLS={tls} TIER={tier} VALUE={value} RAM={ram}
+export DISK_SIZE={disk_size} WORKERS={workers} ZERO_COPY={zero_copy} BUDGET_GB={budget_gb}
+export SERVER_IP={server_ip} DONE_PORT={done_port}
+echo "arm label={label}"
+bash ~/rack/server.sh
+'''
+
+[[jobs.steps]]
+uses = "barrier"
+name = "cachebench-done"
+timeout = 3600
+
+[[jobs.steps]]
+uses = "shell"
+[jobs.steps.with]
+run = "sleep 30"
+
+[[jobs]]
+name = "client"
+tags = ["z2.baremetal"]
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+[jobs.steps.with]
+name = "{bins}"
+path = "bins.tgz"
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+[jobs.steps.with]
+name = "{rack}"
+path = "rack.tgz"
+
+[[jobs.steps]]
+uses = "anvil-vm"
+[jobs.steps.with]
+shape = "z2.c"
+image = "{image}"
+gpu = false
+boot_timeout = 600
+payload_timeout = 3600
+inputs = [
+  { src = "bins.tgz", dest = "/home/anvil" },
+  { src = "rack.tgz", dest = "/home/anvil" },
+]
+artifacts = ["/tmp/job/client.log", "/tmp/job/check.log", "/tmp/job/cachecannon.toml", "/tmp/job/result.jsonl", "/tmp/job/cachecannon.err", "/tmp/job/status"]
+upload = true
+payload = '''
+cd ~ && tar xzf bins.tgz && mkdir -p rack && tar xzf rack.tgz -C rack
+export SERVER_IP={server_ip} CLIENT_IP={client_ip} DONE_PORT={done_port} TLS={tls}
+export VALUE={value} KEYS={keys} GET={get} SET={set} CONNS={conns} PIPELINE={pipeline}
+export THREADS={threads} WARMUP={warmup} DURATION={duration} CHECK={check}
+echo "arm label={label} runtime={runtime}"
+bash ~/rack/client.sh
+exit 0
+'''
+
+[[jobs.steps]]
+uses = "barrier"
+name = "cachebench-done"
+timeout = 3600
+
+[[jobs.steps]]
+uses = "shell"
+[jobs.steps.with]
+run = "set +e; rc=$(cat status); grep -E '^(CHECK|VERDICT)' client.log; echo \"client verdict $rc\"; exit $rc"

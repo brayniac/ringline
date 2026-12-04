@@ -1,0 +1,122 @@
+[
+ {
+  "runtime": "ringline",
+  "tls": "0",
+  "label": "smoke-ringline-plain",
+  "keys": "100000",
+  "value": "4096",
+  "ram": "4G",
+  "conns": "64",
+  "threads": "8",
+  "warmup": "2s",
+  "duration": "10s"
+ },
+ {
+  "runtime": "ringline",
+  "tls": "1",
+  "label": "smoke-ringline-tls",
+  "keys": "100000",
+  "value": "4096",
+  "ram": "4G",
+  "conns": "64",
+  "threads": "8",
+  "warmup": "2s",
+  "duration": "10s"
+ },
+ {
+  "runtime": "tokio",
+  "tls": "0",
+  "label": "smoke-tokio-plain",
+  "keys": "100000",
+  "value": "4096",
+  "ram": "4G",
+  "conns": "64",
+  "threads": "8",
+  "warmup": "2s",
+  "duration": "10s"
+ },
+ {
+  "runtime": "tokio",
+  "tls": "1",
+  "label": "smoke-tokio-tls",
+  "keys": "100000",
+  "value": "4096",
+  "ram": "4G",
+  "conns": "64",
+  "threads": "8",
+  "warmup": "2s",
+  "duration": "10s"
+ },
+ {
+  "runtime": "tokio-pc",
+  "tls": "0",
+  "label": "smoke-tokio-pc-plain",
+  "keys": "100000",
+  "value": "4096",
+  "ram": "4G",
+  "conns": "64",
+  "threads": "8",
+  "warmup": "2s",
+  "duration": "10s"
+ },
+ {
+  "runtime": "tokio-pc",
+  "tls": "1",
+  "label": "smoke-tokio-pc-tls",
+  "keys": "100000",
+  "value": "4096",
+  "ram": "4G",
+  "conns": "64",
+  "threads": "8",
+  "warmup": "2s",
+  "duration": "10s"
+ },
+ {
+  "runtime": "tokio-uring",
+  "tls": "0",
+  "label": "smoke-tokio-uring-plain",
+  "keys": "100000",
+  "value": "4096",
+  "ram": "4G",
+  "conns": "64",
+  "threads": "8",
+  "warmup": "2s",
+  "duration": "10s"
+ },
+ {
+  "runtime": "tokio-uring",
+  "tls": "1",
+  "label": "smoke-tokio-uring-tls",
+  "keys": "100000",
+  "value": "4096",
+  "ram": "4G",
+  "conns": "64",
+  "threads": "8",
+  "warmup": "2s",
+  "duration": "10s"
+ },
+ {
+  "runtime": "multiring",
+  "tls": "0",
+  "label": "smoke-multiring-plain",
+  "keys": "100000",
+  "value": "4096",
+  "ram": "4G",
+  "conns": "64",
+  "threads": "8",
+  "warmup": "2s",
+  "duration": "10s"
+ },
+ {
+  "runtime": "multiring",
+  "tls": "1",
+  "label": "smoke-multiring-tls",
+  "keys": "100000",
+  "value": "4096",
+  "ram": "4G",
+  "conns": "64",
+  "threads": "8",
+  "warmup": "2s",
+  "duration": "10s"
+ }
+]

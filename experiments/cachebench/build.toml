@@ -1,0 +1,104 @@
+# Builds the cachebench servers, cachebench-check, the multiring echo server
+# and cachecannon in the image the benchmark guests boot, generates the
+# throwaway TLS certificate, smoke-tests echo-multiring against bench-client
+# on loopback (plaintext and TLS), and uploads bins.tgz for arm.toml.
+#
+# Staged on the context: src.tgz from experiments/cachebench/bundle.sh.
+# On hv03: cachecannon's fat-LTO link needs more memory than a guest on delta
+# may have.
+name = "cachebench-build"
+
+[params]
+image = "debian-13-7.1"
+# cachecannon (github.com/brayniac/cachecannon, public) at this commit.
+cachecannon_rev = "1f557567cee99edadbd0e8e90ed3ed79195aebe2"
+
+[[jobs]]
+name = "build"
+tags = ["host:hv03", "hypervisor", "x86_64"]
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+[jobs.steps.with]
+name = "src.tgz"
+path = "src.tgz"
+
+[[jobs.steps]]
+uses = "anvil-vm"
+[jobs.steps.with]
+shape = "auto.c"
+memory_gib = 24
+image = "{image}"
+gpu = false
+boot_timeout = 300
+payload_timeout = 5400
+inputs = [{ src = "src.tgz", dest = "/home/anvil" }]
+artifacts = ["/tmp/job/build.log", "/tmp/job/bins.tgz", "/tmp/job/status"]
+upload = true
+payload = '''
+set -uo pipefail
+mkdir -p /tmp/job ~/w
+echo 1 > /tmp/job/status
+exec > >(tee /tmp/job/build.log) 2>&1
+uname -r; nproc; rustc --version; cargo --version
+tar -C ~/w -xzf ~/src.tgz
+cd ~/w/ringline
+ulimit -Sn 65536
+cargo build --locked --release -p cachebench || { echo "BUILD FAILED cachebench"; exit 0; }
+cargo build --locked --release -p ringline-bench --bin bench-client --bin bench-server \
+  || { echo "BUILD FAILED ringline-bench"; exit 0; }
+# Lint the arms that only Linux builds (tokio-uring, the io_uring backend).
+cargo clippy --locked -p cachebench -p cachebench-core --all-targets -- -D warnings \
+  || { echo "CLIPPY FAILED cachebench"; exit 0; }
+# From its own directory, so its .cargo/config.toml applies.
+(cd bench-multiring && cargo build --locked --release) || { echo "BUILD FAILED bench-multiring"; exit 0; }
+(cd bench-multiring && cargo clippy --locked --all-targets -- -D warnings) \
+  || { echo "CLIPPY FAILED bench-multiring"; exit 0; }
+git clone -q https://github.com/brayniac/cachecannon ~/w/cachecannon \
+  && git -C ~/w/cachecannon checkout -q {cachecannon_rev} \
+  && (cd ~/w/cachecannon && cargo build --locked --release --bin cachecannon) \
+  || { echo "BUILD FAILED cachecannon"; exit 0; }
+B=/tmp/job/bins
+mkdir -p $B
+cp target/release/cachebench-ringline target/release/cachebench-tokio \
+   target/release/cachebench-tokio-pc target/release/cachebench-tokio-uring \
+   target/release/cachebench-check target/release/bench-client \
+   bench-multiring/target/release/cachebench-multiring \
+   bench-multiring/target/release/echo-multiring \
+   ~/w/cachecannon/target/release/cachecannon $B/
+$B/cachebench-check cert --out $B/certs || { echo "CERT FAILED"; exit 0; }
+echo "source: $(sha256sum ~/src.tgz)"
+echo "cachecannon: $(git -C ~/w/cachecannon rev-parse HEAD)"
+
+# echo-multiring on loopback, plaintext and TLS: bench-client checks the
+# length of every echo.
+smoke() {
+  local name=$1; shift
+  $B/echo-multiring --addr 127.0.0.1:7878 --workers 2 --msg-size 4096 "$@" > /tmp/job/echo-$name.log 2>&1 &
+  local pid=$!
+  for i in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/7878) 2>/dev/null && break; sleep 0.2; done
+  local tls=""
+  if [ "$name" = tls ]; then tls=--tls; fi
+  $B/bench-client --runtime ringline --addr 127.0.0.1:7878 --clients 8 --threads 1 \
+    --msg-size 4096 --warmup 1 --duration 3 $tls > /tmp/job/echo-$name.json 2> /tmp/job/echo-$name-client.log
+  local rc=$?
+  kill $pid; wait $pid
+  echo "ECHO SMOKE $name client_rc=$rc"
+  cat /tmp/job/echo-$name.json; echo
+  tail -5 /tmp/job/echo-$name.log /tmp/job/echo-$name-client.log
+  return $rc
+}
+smoke plain || { echo "ECHO SMOKE FAILED plain"; exit 0; }
+smoke tls --tls || { echo "ECHO SMOKE FAILED tls"; exit 0; }
+rm $B/bench-client
+tar -C /tmp/job -czf /tmp/job/bins.tgz bins
+ls -l $B /tmp/job/bins.tgz
+echo ALLDONE
+echo 0 > /tmp/job/status
+exit 0
+'''
+
+[[jobs.steps]]
+uses = "shell"
+[jobs.steps.with]
+run = "set +e; rc=$(cat status); grep -E 'FAILED|ALLDONE' build.log; echo \"build exited $rc\"; exit $rc"
