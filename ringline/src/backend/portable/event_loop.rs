@@ -3384,7 +3384,7 @@ mod tests {
         );
         assert!(matches!(
             &el.driver.forward_done[source as usize],
-            Some(crate::backend::portable::driver::ForwardDone::Settled(Err(e))) if e.error().raw_os_error() == Some(libc::EPIPE)
+            Some((_, crate::backend::portable::driver::ForwardDone::Settled(Err(e)))) if e.error().raw_os_error() == Some(libc::EPIPE)
                 && e.forwarded() == chunk.len()
         ));
     }
@@ -3416,8 +3416,9 @@ mod tests {
         el.drain_pending_closes();
         assert!(matches!(
             el.driver.forward_done[source as usize],
-            Some(crate::backend::portable::driver::ForwardDone::SourceClosed(
-                3
+            Some((
+                _,
+                crate::backend::portable::driver::ForwardDone::SourceClosed(3)
             ))
         ));
         assert_eq!(
@@ -3427,6 +3428,56 @@ mod tests {
             Some(libc::ECONNRESET),
             "the teardown took the source's read error"
         );
+    }
+
+    /// A forward future held unpolled while its source is torn down and the
+    /// slot goes to a new connection with its own forward: polled then, it
+    /// resolves with its own (empty) result and leaves the later forward's
+    /// state and result alone.
+    #[test]
+    fn a_stale_forward_future_does_not_take_a_later_forwards_state() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (source, _client) = attach_conn(&mut el.driver);
+        let (sink, _sink_client) = attach_conn(&mut el.driver);
+        let sink_gen = el.driver.connections.generation(sink);
+        let ctx1 = ConnCtx::new(source, el.driver.connections.generation(source));
+        let mut f1 = Box::pin(in_poll(&mut el, || {
+            ctx1.forward_to(sink, sink_gen, 1 << 30)
+        }));
+        assert!(el.driver.forward_conn[source as usize].is_some());
+
+        // F1's source is torn down; its slot goes to a new connection.
+        assert!(el.driver.abort(source));
+        el.drain_pending_closes();
+        let (source2, _client2) = attach_conn(&mut el.driver);
+        assert_eq!(source2, source, "precondition: the slot is reused");
+        let ctx2 = ConnCtx::new(source2, el.driver.connections.generation(source2));
+        assert_ne!(ctx1.generation, ctx2.generation);
+        let mut f2 = Box::pin(in_poll(&mut el, || {
+            ctx2.forward_to(sink, sink_gen, 1 << 30)
+        }));
+        assert!(el.driver.forward_conn[source as usize].is_some());
+
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let r = in_poll(&mut el, || f1.as_mut().poll(&mut cx));
+        assert!(matches!(r, std::task::Poll::Ready(Ok(0))), "{r:?}");
+        assert!(
+            el.driver.forward_conn[source as usize].is_some(),
+            "the stale future took the later forward's state"
+        );
+        assert_eq!(el.driver.forward_feeder[sink as usize], Some(source));
+
+        // F2's source is torn down too; F2 gets its own count, which F1
+        // (polled already) cannot have taken.
+        el.driver.forward_conn[source as usize]
+            .as_mut()
+            .unwrap()
+            .forwarded = 7;
+        assert!(el.driver.abort(source));
+        el.drain_pending_closes();
+        let r = in_poll(&mut el, || f2.as_mut().poll(&mut cx));
+        assert!(matches!(r, std::task::Poll::Ready(Ok(7))), "{r:?}");
     }
 
     /// A sink whose write failed is closing but not aborted: the failed
