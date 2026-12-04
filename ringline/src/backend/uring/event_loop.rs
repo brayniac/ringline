@@ -7444,6 +7444,9 @@ mod tests {
                 free_slots,
                 "{to} {errno}: released"
             );
+            // Reported once, so the next send goes out.
+            let err = el.driver.take_udp_send_error(0).expect("stored");
+            assert_eq!(err.raw_os_error(), Some(errno));
         }
     }
 
@@ -16143,12 +16146,13 @@ mod tests {
         let peer: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
         let free_slots = el.driver.udp_sockets[0].send_freelist.len();
 
-        // Two failures: the first is kept.
-        for errno in [libc::EAFNOSUPPORT, libc::EIO] {
-            el.driver.udp_send_to(0, peer, b"datagram", None).unwrap();
-            let ud = last_udp_send(&el);
-            el.test_dispatch_cqe(ud, -errno, 0);
-        }
+        // Two sends in flight, both failing: the first error is kept.
+        el.driver.udp_send_to(0, peer, b"datagram", None).unwrap();
+        let first = last_udp_send(&el);
+        el.driver.udp_send_to(0, peer, b"datagram", None).unwrap();
+        let second = last_udp_send(&el);
+        el.test_dispatch_cqe(first, -libc::EAFNOSUPPORT, 0);
+        el.test_dispatch_cqe(second, -libc::EIO, 0);
         let err = el.driver.take_udp_send_error(0).expect("an error");
         assert_eq!(err.raw_os_error(), Some(libc::EAFNOSUPPORT));
         assert!(el.driver.take_udp_send_error(0).is_none(), "cleared");
