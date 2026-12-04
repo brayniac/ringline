@@ -3480,6 +3480,44 @@ mod tests {
         assert!(matches!(r, std::task::Poll::Ready(Ok(7))), "{r:?}");
     }
 
+    /// As above, but the later forward's source is torn down too before the
+    /// stale future polls: the stale future leaves the later forward's
+    /// result for it.
+    #[test]
+    fn a_stale_forward_future_does_not_take_a_later_forwards_result() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (source, _client) = attach_conn(&mut el.driver);
+        let (sink, _sink_client) = attach_conn(&mut el.driver);
+        let sink_gen = el.driver.connections.generation(sink);
+        let ctx1 = ConnCtx::new(source, el.driver.connections.generation(source));
+        let mut f1 = Box::pin(in_poll(&mut el, || {
+            ctx1.forward_to(sink, sink_gen, 1 << 30)
+        }));
+        assert!(el.driver.abort(source));
+        el.drain_pending_closes();
+
+        let (source2, _client2) = attach_conn(&mut el.driver);
+        assert_eq!(source2, source, "precondition: the slot is reused");
+        let ctx2 = ConnCtx::new(source2, el.driver.connections.generation(source2));
+        let mut f2 = Box::pin(in_poll(&mut el, || {
+            ctx2.forward_to(sink, sink_gen, 1 << 30)
+        }));
+        el.driver.forward_conn[source as usize]
+            .as_mut()
+            .unwrap()
+            .forwarded = 7;
+        assert!(el.driver.abort(source));
+        el.drain_pending_closes();
+        assert!(el.driver.forward_done[source as usize].is_some());
+
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let r = in_poll(&mut el, || f1.as_mut().poll(&mut cx));
+        assert!(matches!(r, std::task::Poll::Ready(Ok(0))), "{r:?}");
+        let r = in_poll(&mut el, || f2.as_mut().poll(&mut cx));
+        assert!(matches!(r, std::task::Poll::Ready(Ok(7))), "{r:?}");
+    }
+
     /// A sink whose write failed is closing but not aborted: the failed
     /// write takes `fail_connection_on_send_error`, which requests a close
     /// without setting `aborted`. A forward into it is refused from then on,
