@@ -92,6 +92,28 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked --all-targets -- -D warnings
 
+  # bench-multiring is excluded from the workspace (it patches tokio with the
+  # tokio-multiring fork, and a patch applies to a whole workspace), so no
+  # job above builds it. It shares cachebench-core by path, so a change there
+  # can break it; this job catches that. It runs from the directory so that
+  # bench-multiring/.cargo/config.toml (--cfg tokio_unstable) applies. Its
+  # Cargo.lock pins the fork's commits; the audit job does not read it.
+  bench-multiring:
+    name: Clippy (bench-multiring)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: bench-multiring
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bench-multiring
+      - run: cargo clippy --locked --all-targets -- -D warnings
+
   msrv:
     name: MSRV
     runs-on: ubuntu-latest
