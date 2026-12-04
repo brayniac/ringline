@@ -8,7 +8,7 @@
 set -euo pipefail
 rev=${1:-HEAD}
 out=$(realpath "${2:-src.tgz}" 2>/dev/null || echo "$PWD/${2:-src.tgz}")
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" && cd "$(git rev-parse --show-toplevel)"
 git archive --format=tar.gz --prefix=ringline/ -o "$out" "$rev"
 echo "$(git rev-parse "$rev") -> $out"
 ls -l "$out"
