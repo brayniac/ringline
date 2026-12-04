@@ -2397,7 +2397,19 @@ mod tests {
             b.wait(&mut out, Some(Duration::from_millis(5))).unwrap();
         }
         assert_eq!(b.backstop_list.len(), 1, "only the waiting slot is listed");
-        // Still waiting after a backstop run: listed once, not twice.
+        // A second stop before the backstop runs: the retry gets `EAGAIN`
+        // again, and the slot stays listed once.
+        let i = fd.slot as usize;
+        b.slots[i].writable = true;
+        b.mark_dirty(i);
+        b.wait(&mut out, Some(Duration::from_millis(5))).unwrap();
+        assert!(!b.slots[i].writable, "the retry did not stop for room");
+        assert_eq!(
+            b.backstop_list.len(),
+            1,
+            "a second stop listed the slot twice"
+        );
+        // Still waiting after a backstop run: listed once.
         b.wait(&mut out, Some(Duration::from_secs(5))).unwrap();
         assert_eq!(b.backstop_list.len(), 1);
         // Drain the peer so the send completes.
