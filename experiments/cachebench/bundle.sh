@@ -7,8 +7,8 @@
 # Committed files only (git archive), so the build is of a named commit.
 set -euo pipefail
 rev=${1:-HEAD}
-out=${2:-src.tgz}
-cd "$(git rev-parse --show-toplevel)"
-git archive --format=tar.gz --prefix=ringline/ -o "$OLDPWD/$out" "$rev"
+out=$(realpath "${2:-src.tgz}" 2>/dev/null || echo "$PWD/${2:-src.tgz}")
+cd "$(dirname "$0")"
+git archive --format=tar.gz --prefix=ringline/ -o "$out" "$rev"
 echo "$(git rev-parse "$rev") -> $out"
-ls -l "$OLDPWD/$out"
+ls -l "$out"
