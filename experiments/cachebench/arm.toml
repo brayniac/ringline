@@ -6,8 +6,10 @@
 # the scripts beside this file as {rack} (tar czf rack.tgz -C experiments
 # cachebench).
 #
-# The client job's verdict (status) is 0 only if cachebench-check passed and
-# cachecannon reported no errors, no failed connections and some responses.
+# The client job's verdict (status) is 0 only if cachebench-check passed
+# before and after the load (after: the server is still up), and cachecannon
+# reported no errors, no failed connections, some responses and a hit rate
+# of at least {min_hit_pct}. The server job does not fail the arm.
 name = "cachebench-arm"
 
 [params]
@@ -29,7 +31,8 @@ set = "10"
 warmup = "5s"
 duration = "20s"
 budget_gb = "64"
-check = "1"              # run cachebench-check before the load
+check = "1"              # run cachebench-check before and after the load
+min_hit_pct = "0"        # cachecannon's hit rate below this fails the arm
 rack = "rack-1.tgz"
 bins = "bins-1.tgz"
 image = "debian-13-7.1"
@@ -118,13 +121,13 @@ inputs = [
   { src = "bins.tgz", dest = "/home/anvil" },
   { src = "rack.tgz", dest = "/home/anvil" },
 ]
-artifacts = ["/tmp/job/client.log", "/tmp/job/check.log", "/tmp/job/cachecannon.toml", "/tmp/job/result.jsonl", "/tmp/job/cachecannon.err", "/tmp/job/status"]
+artifacts = ["/tmp/job/client.log", "/tmp/job/check.log", "/tmp/job/check-after.log", "/tmp/job/cachecannon.toml", "/tmp/job/result.jsonl", "/tmp/job/cachecannon.err", "/tmp/job/status"]
 upload = true
 payload = '''
 cd ~ && tar xzf bins.tgz && mkdir -p rack && tar xzf rack.tgz -C rack
 export SERVER_IP={server_ip} CLIENT_IP={client_ip} DONE_PORT={done_port} TLS={tls}
 export VALUE={value} KEYS={keys} GET={get} SET={set} CONNS={conns} PIPELINE={pipeline}
-export THREADS={threads} WARMUP={warmup} DURATION={duration} CHECK={check}
+export THREADS={threads} WARMUP={warmup} DURATION={duration} CHECK={check} MIN_HIT_PCT={min_hit_pct}
 echo "arm label={label} runtime={runtime}"
 bash ~/rack/client.sh
 exit 0

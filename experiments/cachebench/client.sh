@@ -3,9 +3,11 @@
 # server, run cachebench-check (CHECK=1), prefill and run cachecannon, signal
 # the server, and write the verdict. Environment: SERVER_IP, CLIENT_IP,
 # DONE_PORT, TLS (0|1), VALUE, KEYS, GET, SET, CONNS, PIPELINE, THREADS,
-# WARMUP, DURATION, CHECK. Writes under /tmp/job; /tmp/job/status is 0 only
-# when the check passed (or was skipped) and cachecannon reported no errors,
-# no failed connections and a nonzero number of responses.
+# WARMUP, DURATION, CHECK, MIN_HIT_PCT. Writes under /tmp/job;
+# /tmp/job/status is 0 only when the checks before and after the load passed
+# (or were skipped), and cachecannon reported no errors, no failed
+# connections, a nonzero number of responses and a hit rate of at least
+# MIN_HIT_PCT. The check after the load also fails if the server died.
 set -uo pipefail
 J=/tmp/job
 mkdir -p $J
@@ -84,14 +86,24 @@ cat $J/cachecannon.toml
 sudo prlimit --pid $$ --memlock=unlimited:unlimited --nofile=65536:65536
 "$B/cachecannon" $J/cachecannon.toml > $J/result.jsonl 2> $J/cachecannon.err
 rc=$?
+
+# Again after the load, smaller: the server is still up and still correct.
+after=skipped
+if [ "$CHECK" = 1 ]; then
+  "$B/cachebench-check" verify --server "$SERVER_IP:6379" $tlsflag --keys 20 --sizes 64,4096 \
+    > $J/check-after.log 2>&1
+  crc=$?
+  cat $J/check-after.log
+  if [ $crc = 0 ]; then after=ok; else after=failed; fi
+fi
 signal
 echo "cachecannon exited $rc"
 tail -c 2000 $J/result.jsonl; echo
 grep -E "ERROR|WARN" $J/cachecannon.err | tail -20
 
-python3 - "$J/result.jsonl" "$rc" "$check" <<'PY'
+python3 - "$J/result.jsonl" "$rc" "$check" "$after" "$MIN_HIT_PCT" <<'PY'
 import json, sys
-path, rc, check = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+path, rc, check, after, min_hit = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], float(sys.argv[5])
 result = None
 for line in open(path):
     try:
@@ -103,6 +115,8 @@ for line in open(path):
 problems = []
 if check == "failed":
     problems.append("cachebench-check failed")
+if after == "failed":
+    problems.append("cachebench-check after the load failed")
 if rc != 0:
     problems.append(f"cachecannon exited {rc}")
 if result is None:
@@ -114,12 +128,14 @@ else:
         problems.append(f"conns_failed={result['conns_failed']}")
     if result["responses"] == 0:
         problems.append("no responses")
+    if result["hit_pct"] < min_hit:
+        problems.append(f"hit_pct={result['hit_pct']:.2f} below {min_hit}")
 summary = "" if result is None else (
     f"throughput={result['throughput']} responses={result['responses']} "
     f"errors={result['errors']} conns_failed={result['conns_failed']} "
     f"hit_pct={result['hit_pct']:.2f} get_p50_us={result['get']['p50_us']} "
     f"get_p99_us={result['get']['p99_us']} set_count={result['set']['count']}")
 verdict = "pass" if not problems else "fail"
-print(f"VERDICT {verdict} check={check} {summary} {'; '.join(problems)}")
+print(f"VERDICT {verdict} check={check} check_after={after} {summary} {'; '.join(problems)}")
 open("/tmp/job/status", "w").write("0\n" if not problems else "1\n")
 PY

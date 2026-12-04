@@ -57,18 +57,36 @@ These are known and deliberate unless marked; a comparison has to state them.
   `--workers + 2` of them.
 - Connection placement. ringline's acceptor thread hands connections to
   workers round robin; tokio-pc and tokio-uring take them from per-worker
-  `SO_REUSEPORT` queues (kernel hash); tokio and multiring accept on one
-  listener and spawn onto the work-stealing scheduler. ringline has an extra
-  thread (the acceptor) that the per-core arms do not.
-- Receive path. ringline receives into the connection's accumulator;
-  tokio and tokio-pc `read_buf` into a growable `Vec`; tokio-uring reads
-  into the input `Vec`'s spare capacity; multiring receives into a 64 KiB
-  pool buffer and copies into the input `Vec` (one copy more).
-- Send path. Replies for all commands parsed from one receive are coalesced
-  into one buffer and sent once on every arm. ringline sends with
-  `send_backpressured` through its send pool (2048 slots of 16448 bytes,
-  set explicitly); tokio arms `write_all`; tokio-uring `write_all` with the
-  owned `Vec`; multiring `send_bytes` with the `Vec` turned into `Bytes`.
+  `SO_REUSEPORT` queues (kernel hash) on the workers themselves; tokio and
+  multiring accept on the `block_on` thread, which is not a worker, and
+  spawn onto the work-stealing scheduler (multiring submits each accept
+  from that thread to a worker's ring). So ringline, tokio and multiring
+  each have one thread beyond the workers, and tokio-pc and tokio-uring
+  have none.
+- Receive path. ringline receives into the connection's accumulator,
+  32 KiB at a time (the default `recv_direct_region`), plaintext or
+  ciphertext; tokio and tokio-pc `read_buf` into a growable `Vec` with at
+  least 16 KiB free; tokio-uring reads into the input `Vec`'s spare
+  capacity; multiring receives into a 64 KiB buffer from a pool shared by
+  all workers (a mutex and a semaphore per receive) and copies into the
+  input `Vec`, one copy more. Values above 32 KiB take more receives on
+  ringline.
+- multiring's pool has 2048 receive buffers, and a connection holds one
+  while its receive is parked: past 2048 connections the rest wait for a
+  buffer. echo-multiring holds one per connection for its lifetime
+  (`--buffers`, default 4096).
+- Send path. On the memory tier, the replies to all commands parsed from
+  one receive are coalesced into one buffer and sent once on every arm. A
+  disk-tier GET splits that: tokio writes the pending replies with the
+  header, then the value; ringline stops parsing at the GET and sends what
+  follows separately; multiring makes three sends with `--zero-copy`.
+  ringline sends with `send_backpressured` through its send pool (2048
+  slots of 16448 bytes, set explicitly; a single reply larger than the
+  whole pool fails and closes the connection, logged); tokio arms
+  `write_all` and then `flush`; tokio-uring `write_all` with the owned
+  `Vec`; multiring `send_bytes` with the `Vec` turned into `Bytes`, which
+  gives the buffer away, so each reply and each TLS ciphertext is a new
+  allocation where the other arms reuse theirs.
 - TLS record layer: above.
 - Disk tier. tokio and tokio-pc use `spawn_blocking` with `pread`/`pwrite`;
   ringline uses `direct_io` on the worker's ring and a registered region;
@@ -76,5 +94,8 @@ These are known and deliberate unless marked; a comparison has to state them.
   rings with `--polled`). tokio-uring refuses `--disk`: not implemented.
   `--zero-copy` applies to disk-tier GETs only and only on ringline and
   multiring.
+- Segment memory is the same on every arm: one anonymous mapping on
+  ordinary pages, written once at start (`store::map_memory`); multiring's
+  is its registered `BufferPool`, also on ordinary pages.
 - Release profile. Both workspaces build with the default release profile
   (neither sets `[profile.release]`).

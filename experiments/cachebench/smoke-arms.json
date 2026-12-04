@@ -9,7 +9,8 @@
   "conns": "64",
   "threads": "8",
   "warmup": "2s",
-  "duration": "10s"
+  "duration": "10s",
+  "min_hit_pct": "99"
  },
  {
   "runtime": "ringline",
@@ -21,7 +22,8 @@
   "conns": "64",
   "threads": "8",
   "warmup": "2s",
-  "duration": "10s"
+  "duration": "10s",
+  "min_hit_pct": "99"
  },
  {
   "runtime": "tokio",
@@ -33,7 +35,8 @@
   "conns": "64",
   "threads": "8",
   "warmup": "2s",
-  "duration": "10s"
+  "duration": "10s",
+  "min_hit_pct": "99"
  },
  {
   "runtime": "tokio",
@@ -45,7 +48,8 @@
   "conns": "64",
   "threads": "8",
   "warmup": "2s",
-  "duration": "10s"
+  "duration": "10s",
+  "min_hit_pct": "99"
  },
  {
   "runtime": "tokio-pc",
@@ -57,7 +61,8 @@
   "conns": "64",
   "threads": "8",
   "warmup": "2s",
-  "duration": "10s"
+  "duration": "10s",
+  "min_hit_pct": "99"
  },
  {
   "runtime": "tokio-pc",
@@ -69,7 +74,8 @@
   "conns": "64",
   "threads": "8",
   "warmup": "2s",
-  "duration": "10s"
+  "duration": "10s",
+  "min_hit_pct": "99"
  },
  {
   "runtime": "tokio-uring",
@@ -81,7 +87,8 @@
   "conns": "64",
   "threads": "8",
   "warmup": "2s",
-  "duration": "10s"
+  "duration": "10s",
+  "min_hit_pct": "99"
  },
  {
   "runtime": "tokio-uring",
@@ -93,7 +100,8 @@
   "conns": "64",
   "threads": "8",
   "warmup": "2s",
-  "duration": "10s"
+  "duration": "10s",
+  "min_hit_pct": "99"
  },
  {
   "runtime": "multiring",
@@ -105,7 +113,8 @@
   "conns": "64",
   "threads": "8",
   "warmup": "2s",
-  "duration": "10s"
+  "duration": "10s",
+  "min_hit_pct": "99"
  },
  {
   "runtime": "multiring",
@@ -117,6 +126,7 @@
   "conns": "64",
   "threads": "8",
   "warmup": "2s",
-  "duration": "10s"
+  "duration": "10s",
+  "min_hit_pct": "99"
  }
 ]

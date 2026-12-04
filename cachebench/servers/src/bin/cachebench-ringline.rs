@@ -267,7 +267,15 @@ impl AsyncEventHandler for Handler {
     fn on_accept(&self, conn: Connection) -> impl std::future::Future<Output = ()> + 'static {
         let shared = self.shared.clone();
         async move {
-            let _ = serve(conn, shared).await;
+            if let Err(e) = serve(conn, shared).await
+                && e.kind() != io::ErrorKind::UnexpectedEof
+                && e.kind() != io::ErrorKind::ConnectionReset
+                && e.kind() != io::ErrorKind::BrokenPipe
+            {
+                // As the tokio arms do. A reply larger than the whole send
+                // pool (2048 x 16448 bytes) ends here with InvalidInput.
+                eprintln!("connection: {e}");
+            }
         }
     }
 
@@ -457,34 +465,6 @@ async fn flusher(shared: Arc<Shared>) -> io::Result<()> {
     }
 }
 
-/// `len` bytes of anonymous memory on ordinary pages: a registered region
-/// on huge pages is charged wrongly to sockets by Linux before the fix to
-/// that, which tokio-multiring avoids the same way.
-fn map(len: usize) -> io::Result<*mut u8> {
-    // SAFETY: a fresh private anonymous mapping, checked below.
-    let ptr = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            len,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-            -1,
-            0,
-        )
-    };
-    if ptr == libc::MAP_FAILED {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the mapping just made.
-    unsafe {
-        #[cfg(target_os = "linux")]
-        libc::madvise(ptr, len, libc::MADV_NOHUGEPAGE);
-        // Touch it now, so registration does not fault it in.
-        std::ptr::write_bytes(ptr.cast::<u8>(), 0, len);
-    }
-    Ok(ptr.cast())
-}
-
 /// The pinned TLS settings of `cachebench_core::tls`, in ringline's fork of
 /// rustls.
 fn tls_config(
@@ -520,7 +500,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let headers = segments + slot_count * slot_size;
     let trailer = headers + slot_count * HEADER_CELL;
     let total = trailer + BLOCK;
-    let base = map(total)?;
+    let base = cachebench_core::store::map_memory(total)?;
     let pointers = (0..cfg.buffers)
         // SAFETY: inside the mapping.
         .map(|i| unsafe { base.add(i * cfg.segment_size) })

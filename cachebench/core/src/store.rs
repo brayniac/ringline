@@ -208,18 +208,47 @@ fn header(bytes: &[u8]) -> Header {
     }
 }
 
-/// Allocates `count` segment buffers aligned to [`BLOCK`], for servers that
-/// do not provide their own. Never freed.
+/// `count` segment buffers of `segment_size` bytes, from [`map_memory`].
+/// Never freed. Every server uses this or [`map_memory`] itself, so the
+/// segments are on the same kind of pages, already faulted in, on every arm.
 pub fn alloc_segments(segment_size: usize, count: usize) -> Vec<*mut u8> {
-    let layout = std::alloc::Layout::from_size_align(segment_size, BLOCK).unwrap();
+    let base = map_memory(segment_size * count).expect("out of memory for segments");
     (0..count)
-        .map(|_| {
-            // SAFETY: the layout has a nonzero size.
-            let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-            assert!(!ptr.is_null(), "out of memory for segments");
-            ptr
-        })
+        // SAFETY: inside the mapping.
+        .map(|i| unsafe { base.add(i * segment_size) })
         .collect()
+}
+
+/// `len` bytes of private anonymous memory on ordinary pages
+/// (`MADV_NOHUGEPAGE` on Linux), written once so that no page is faulted in
+/// during a run. Aligned to the page size, so to [`BLOCK`]. Never unmapped.
+///
+/// Ordinary pages because a registered region on huge pages is charged
+/// wrongly to sockets by Linux before the fix to that (ringline and
+/// tokio-multiring register theirs); the arms that register nothing use the
+/// same pages so the memory does not differ between arms.
+pub fn map_memory(len: usize) -> std::io::Result<*mut u8> {
+    // SAFETY: a fresh private anonymous mapping, checked below.
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the mapping just made.
+    unsafe {
+        #[cfg(target_os = "linux")]
+        libc::madvise(ptr, len, libc::MADV_NOHUGEPAGE);
+        std::ptr::write_bytes(ptr.cast::<u8>(), 0, len);
+    }
+    Ok(ptr.cast())
 }
 
 impl Store {

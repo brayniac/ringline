@@ -73,7 +73,11 @@ impl Session {
     /// alert before closing.
     pub fn receive(&mut self, mut ciphertext: &[u8], plain: &mut Vec<u8>) -> io::Result<()> {
         while !ciphertext.is_empty() {
-            self.conn.read_tls(&mut ciphertext)?;
+            // 0 once close_notify has been received: rustls reads nothing
+            // more, and the rest of `ciphertext` would never be consumed.
+            if self.conn.read_tls(&mut ciphertext)? == 0 {
+                break;
+            }
             self.conn.process_new_packets().map_err(io::Error::other)?;
             // Drain as we go: rustls holds a bounded amount of plaintext.
             self.read_plaintext(plain)?;
