@@ -123,6 +123,14 @@ async fn connect(args: &Verify) -> io::Result<Box<dyn Stream>> {
     Ok(Box::new(connector.connect(name, socket).await?))
 }
 
+/// Writes `bytes` and flushes: tokio-rustls can keep ciphertext in the
+/// session after `write_all` returns, and the reply this waits for next
+/// would never come.
+async fn send(stream: &mut Box<dyn Stream>, bytes: &[u8]) -> io::Result<()> {
+    stream.write_all(bytes).await?;
+    stream.flush().await
+}
+
 /// The key of connection `conn`'s `i`-th item at `size`.
 fn key(conn: usize, size: usize, i: usize) -> Vec<u8> {
     format!("check:{conn}:{size}:{i}").into_bytes()
@@ -317,7 +325,7 @@ async fn set_all(
                 let key = key(conn, size, i);
                 command(&mut out, &[b"SET", &key, &value(&key, size)]);
             }
-            stream.write_all(&out).await?;
+            send(stream, &out).await?;
             for &i in batch {
                 match reader.next(stream).await? {
                     Reply::Simple(s) if s == b"OK" => counts.sets += 1,
@@ -348,7 +356,7 @@ async fn get_all(
             for &i in batch {
                 command(&mut out, &[b"GET", &key(owner, size, i)]);
             }
-            stream.write_all(&out).await?;
+            send(stream, &out).await?;
             for &i in batch {
                 let key = key(owner, size, i);
                 match reader.next(stream).await? {
@@ -391,7 +399,7 @@ async fn nil_checks(
     command(&mut out, &[b"SET", b"check:deleted", b"x"]);
     command(&mut out, &[b"DEL", b"check:deleted"]);
     command(&mut out, &[b"GET", b"check:deleted"]);
-    stream.write_all(&out).await?;
+    send(stream, &out).await?;
     let want = [
         Reply::Nil,
         Reply::Simple(b"OK".to_vec()),

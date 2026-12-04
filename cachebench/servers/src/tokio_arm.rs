@@ -157,6 +157,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 Step::Busy(_) => tokio::time::sleep(Duration::from_micros(100)).await,
                 Step::Close => {
                     stream.write_all(&out).await?;
+                    stream.flush().await?;
                     return Ok(());
                 }
                 Step::Disk(used, read) => {
@@ -169,6 +170,11 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             stream.write_all(&out).await?;
             out.clear();
         }
+        // tokio-rustls's `poll_write` can accept plaintext and leave its
+        // ciphertext in the session when the socket is full; without a flush
+        // the rest of the reply waits for the next receive, which the client
+        // will not send until it has the reply. A no-op on a plain socket.
+        stream.flush().await?;
         // Keep what is left of a partial command at the front.
         if start > 0 {
             input.drain(..start);
