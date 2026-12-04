@@ -78,7 +78,10 @@ tar -C /tmp/job -czf /tmp/job/bins.tgz bins
 touch /tmp/job/echo-plain.log /tmp/job/echo-tls.log
 
 # echo-multiring on loopback, plaintext and TLS: bench-client checks the
-# length of every echo.
+# length of every echo. Linux 7.1 charges io_uring rings to RLIMIT_MEMLOCK,
+# and the guest's default 8 MiB does not cover the rings and the pool:
+# echo-multiring fails at startup with ENOMEM under it.
+sudo prlimit --pid $$ --memlock=unlimited:unlimited
 smoke() {
   local name=$1; shift
   $B/echo-multiring --addr 127.0.0.1:7878 --workers 2 --msg-size 4096 "$@" > /tmp/job/echo-$name.log 2>&1 &
