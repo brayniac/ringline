@@ -10,6 +10,8 @@ name = "cachebench-build"
 
 [params]
 image = "debian-13-7.1"
+# The context artifact holding the source (bundle.sh's output).
+src = "src.tgz"
 # cachecannon (github.com/brayniac/cachecannon, public) at this commit.
 cachecannon_rev = "1f557567cee99edadbd0e8e90ed3ed79195aebe2"
 
@@ -20,7 +22,7 @@ tags = ["host:hv03", "hypervisor", "x86_64"]
 [[jobs.steps]]
 uses = "systemslab/download-artifact"
 [jobs.steps.with]
-name = "src.tgz"
+name = "{src}"
 path = "src.tgz"
 
 [[jobs.steps]]
