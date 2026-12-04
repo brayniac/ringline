@@ -33,7 +33,7 @@ gpu = false
 boot_timeout = 300
 payload_timeout = 5400
 inputs = [{ src = "src.tgz", dest = "/home/anvil" }]
-artifacts = ["/tmp/job/build.log", "/tmp/job/bins.tgz", "/tmp/job/status"]
+artifacts = ["/tmp/job/build.log", "/tmp/job/bins.tgz", "/tmp/job/status", "/tmp/job/echo-plain.log", "/tmp/job/echo-tls.log"]
 upload = true
 payload = '''
 set -uo pipefail
@@ -69,6 +69,11 @@ cp target/release/cachebench-ringline target/release/cachebench-tokio \
 $B/cachebench-check cert --out $B/certs || { echo "CERT FAILED"; exit 0; }
 echo "source: $(sha256sum ~/src.tgz)"
 echo "cachecannon: $(git -C ~/w/cachecannon rev-parse HEAD)"
+# Packed before the echo smoke, so a smoke failure still leaves the
+# binaries to look at. bench-client is used only here.
+mkdir -p /tmp/job/tools && mv $B/bench-client /tmp/job/tools/
+tar -C /tmp/job -czf /tmp/job/bins.tgz bins
+touch /tmp/job/echo-plain.log /tmp/job/echo-tls.log
 
 # echo-multiring on loopback, plaintext and TLS: bench-client checks the
 # length of every echo.
@@ -79,22 +84,25 @@ smoke() {
   for i in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/7878) 2>/dev/null && break; sleep 0.2; done
   local tls=""
   if [ "$name" = tls ]; then tls=--tls; fi
-  $B/bench-client --runtime ringline --addr 127.0.0.1:7878 --clients 8 --threads 1 \
+  /tmp/job/tools/bench-client --runtime ringline --addr 127.0.0.1:7878 --clients 8 --threads 1 \
     --msg-size 4096 --warmup 1 --duration 3 $tls > /tmp/job/echo-$name.json 2> /tmp/job/echo-$name-client.log
   local rc=$?
-  kill $pid; wait $pid
-  echo "ECHO SMOKE $name client_rc=$rc"
+  local alive=0
+  if kill $pid 2>/dev/null; then alive=1; fi
+  wait $pid
+  echo "ECHO SMOKE $name client_rc=$rc server_alive_at_end=$alive"
   cat /tmp/job/echo-$name.json; echo
-  tail -5 /tmp/job/echo-$name.log /tmp/job/echo-$name-client.log
+  echo "-- server log"; tail -n 30 /tmp/job/echo-$name.log
+  echo "-- client log"; tail -n 30 /tmp/job/echo-$name-client.log
+  if [ $alive = 0 ]; then return 1; fi
   return $rc
 }
-smoke plain || { echo "ECHO SMOKE FAILED plain"; exit 0; }
-smoke tls --tls || { echo "ECHO SMOKE FAILED tls"; exit 0; }
-rm $B/bench-client
-tar -C /tmp/job -czf /tmp/job/bins.tgz bins
+ok=1
+smoke plain || { echo "ECHO SMOKE FAILED plain"; ok=0; }
+smoke tls --tls || { echo "ECHO SMOKE FAILED tls"; ok=0; }
 ls -l $B /tmp/job/bins.tgz
 echo ALLDONE
-echo 0 > /tmp/job/status
+if [ $ok = 1 ]; then echo 0 > /tmp/job/status; fi
 exit 0
 '''
 
