@@ -1,0 +1,22 @@
+[package]
+name = "cachebench-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+description = "Runtime-free cache engine, RESP handling and TLS settings shared by the cachebench servers"
+
+[dependencies]
+# Vendored from brayniac/crucible (vendor/README.md). The package is renamed
+# so it does not collide with vendor/cache-core, an older copy segcache uses.
+cache-core = { path = "../../vendor/crucible-cache-core", package = "crucible-cache-core" }
+resp-proto = { workspace = true }
+parking_lot = "0.12"
+clap = { version = "4", features = ["derive"] }
+libc = { workspace = true }
+# Every arm's TLS runs on rustls 0.23.46: this crate and the tokio servers
+# use it directly, and ringline uses ringline-tls 0.1.2, which is rustls
+# 0.23.46 renamed. bench-multiring pins the same version.
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }

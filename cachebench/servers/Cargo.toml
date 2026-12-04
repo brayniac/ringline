@@ -1,0 +1,49 @@
+[package]
+name = "cachebench"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+description = "The cachebench RESP cache servers on ringline, tokio, tokio per-core and tokio-uring, and a correctness check client"
+
+# One binary per arm, so an arm differs only in the binary it runs
+# (cachebench_core::args::Args is every server's command line).
+[[bin]]
+name = "cachebench-ringline"
+path = "src/bin/cachebench-ringline.rs"
+
+[[bin]]
+name = "cachebench-tokio"
+path = "src/bin/cachebench-tokio.rs"
+
+[[bin]]
+name = "cachebench-tokio-pc"
+path = "src/bin/cachebench-tokio-pc.rs"
+
+# Linux only: on other targets the binary exits with a message.
+[[bin]]
+name = "cachebench-tokio-uring"
+path = "src/bin/cachebench-tokio-uring.rs"
+
+[[bin]]
+name = "cachebench-check"
+path = "src/bin/cachebench-check.rs"
+
+[dependencies]
+cachebench-core = { path = "../core" }
+clap = { version = "4", features = ["derive"] }
+ringline = { workspace = true }
+ringline-tls = { workspace = true, features = ["std", "ring"] }
+rustls-pki-types = { workspace = true, features = ["std"] }
+libc = { workspace = true }
+parking_lot = "0.12"
+socket2 = { version = "0.6", features = ["all"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "macros"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
+rcgen = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tokio-uring = "0.5"

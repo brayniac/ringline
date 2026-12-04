@@ -1,0 +1,38 @@
+# Vendored from brayniac/crucible commit e5b2ccf (cache/core), for the
+# cachebench servers. See vendor/README.md for what was changed here: this
+# manifest only (package renamed, workspace inheritance replaced, the
+# loom/shuttle dependencies, dev-dependencies and bench target removed).
+[package]
+name = "crucible-cache-core"
+version = "0.4.2-alpha.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Vendored cache-core (brayniac/crucible e5b2ccf) for the cachebench servers"
+publish = false
+
+[lib]
+name = "cache_core"
+
+[features]
+default = []
+virtual-clock = []
+# Kept as empty features so the cfgs in the source stay declared; enabling
+# them does not build, since their dependencies were removed.
+loom = []
+shuttle = []
+validation = []
+
+[dependencies]
+ahash = "0.8"
+bytes = "1.11.1"
+clocksource = "1.0"
+crossbeam-deque = "0.8"
+libc = "0.2"
+memmap2 = "0.9"
+parking_lot = "0.12"
+rand = "0.9"
+tracing = "0.1"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+check-cfg = ["cfg(kani)", "cfg(loom)"]

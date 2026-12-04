@@ -196,6 +196,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "cachebench"
+version = "0.1.0"
+dependencies = [
+ "cachebench-core",
+ "clap",
+ "libc",
+ "parking_lot",
+ "rcgen",
+ "ringline",
+ "ringline-tls",
+ "rustls",
+ "rustls-pki-types",
+ "socket2 0.6.4",
+ "tokio",
+ "tokio-rustls",
+ "tokio-uring",
+]
+
+[[package]]
+name = "cachebench-core"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "crucible-cache-core",
+ "libc",
+ "parking_lot",
+ "resp-proto",
+ "rustls",
+]
+
+[[package]]
 name = "cast"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -409,6 +440,21 @@ name = "crossbeam-utils"
 version = "0.8.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0a5c400df2834b80a4c3327b3aad3a4c4cd4de0629063962b03235697506a28"
+
+[[package]]
+name = "crucible-cache-core"
+version = "0.4.2-alpha.0"
+dependencies = [
+ "ahash",
+ "bytes",
+ "clocksource",
+ "crossbeam-deque",
+ "libc",
+ "memmap2",
+ "parking_lot",
+ "rand 0.9.4",
+ "tracing",
+]
 
 [[package]]
 name = "crunchy"

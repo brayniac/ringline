@@ -13,13 +13,24 @@ members = [
     "ringline-http",
     "ringline-bench",
     "ringline-benchmarks",
+    "cachebench/core",
+    "cachebench/servers",
     "tools/doc-diagrams",
 ]
 # The fuzz harness is its own workspace (nightly-only, own lockfile) so it
 # cannot perturb --locked CI for the main workspace. The vendored cache crates
 # are reached only by ringline-bench's path dependencies; excluding them keeps
 # them out of `--workspace` builds, tests and lints (see vendor/README.md).
-exclude = ["fuzz", "vendor/cache-core", "vendor/segcache"]
+# bench-multiring builds against a patched tokio (`[patch.crates-io]`), and a
+# patch applies to a whole workspace, so it is a workspace of its own with
+# its own Cargo.lock (bench-multiring/Cargo.toml).
+exclude = [
+    "fuzz",
+    "vendor/cache-core",
+    "vendor/segcache",
+    "vendor/crucible-cache-core",
+    "bench-multiring",
+]
 
 [workspace.package]
 authors = ["Brian Martin <brayniac@gmail.com>"]
