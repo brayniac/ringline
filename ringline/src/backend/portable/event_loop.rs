@@ -5056,6 +5056,58 @@ mod tests {
         );
     }
 
+    /// After a `Stop` receive error, the delayed re-arm registers the socket
+    /// again: a datagram sent once the delay has passed reaches the
+    /// receiver's queue. On mio's poll selector, which clears a descriptor's
+    /// interest when it fires, a re-arm that skipped the registration would
+    /// leave the socket silent.
+    #[test]
+    fn udp_recv_after_a_stop_error_receives_a_later_datagram() {
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(4, 64)
+            .no_fs()
+            .udp_bind("127.0.0.1:0".parse().unwrap())
+            .tick_timeout_us(0)
+            .build()
+            .expect("valid test config");
+        let (mut el, _wake) = test_loop(&config);
+        // The kernel chose the port; read it back.
+        let fd = el
+            .driver
+            .backend
+            .raw_fd(el.driver.udp_sockets[0].fd)
+            .expect("the UDP socket has a descriptor");
+        // SAFETY: `addr` and `len` are valid for `getsockname`, and `fd` is
+        // the loop's open UDP socket.
+        let port = unsafe {
+            let mut addr: libc::sockaddr_in = std::mem::zeroed();
+            let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            let rc = libc::getsockname(fd, (&mut addr as *mut libc::sockaddr_in).cast(), &mut len);
+            assert_eq!(rc, 0, "getsockname: {}", io::Error::last_os_error());
+            u16::from_be(addr.sin_port)
+        };
+        assert_ne!(port, 0);
+
+        el.complete_udp_recv(0, -libc::ENOMEM);
+        let at = el.driver.next_udp_retry().expect("ENOMEM re-armed at once");
+        while Instant::now() < at {
+            std::thread::sleep(at - Instant::now());
+        }
+        el.fire_deadlines();
+        assert_eq!(el.driver.next_udp_retry(), None, "not armed when due");
+
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+        sender
+            .send_to(b"after-stop", ("127.0.0.1", port))
+            .expect("send_to");
+        pump_until(&mut el, |el| !el.executor.udp_recv_queues[0].is_empty());
+        let datagram = el.executor.udp_recv_queues[0].front().unwrap();
+        assert_eq!(datagram.peer, sender.local_addr().unwrap());
+    }
+
     /// Over io_uring with `defer_recv_arm`, a deferred receive stays deferred
     /// while the backend holds a completion, and the wait does not block; once
     /// no completion is pending it is armed before the wait.
