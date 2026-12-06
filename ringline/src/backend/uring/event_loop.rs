@@ -844,8 +844,19 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
         let initial_len = executor.ready_queue.len();
 
+        // RINGLINE-55 experiment: with RINGLINE_EXP_FLUSH_SLOTS=N, submit
+        // the SQEs pushed so far once tasks in this pass have sealed N or
+        // more send-pool slots since the last such submit, so the kernel
+        // copies sealed TLS records before later tasks evict them from cache.
+        let flush_slots = exp_flush_slots();
+        driver.send_copy_pool.exp_raw_allocs = 0;
+
         let mut i = 0;
         while i < executor.ready_queue.len() {
+            if flush_slots != 0 && driver.send_copy_pool.exp_raw_allocs >= flush_slots {
+                driver.send_copy_pool.exp_raw_allocs = 0;
+                let _ = driver.ring.flush();
+            }
             let raw_id = executor.ready_queue[i];
             let in_initial_batch = i < initial_len;
             i += 1;
@@ -5035,6 +5046,18 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.driver.close_connection(conn_index);
         }
     }
+}
+
+/// RINGLINE-55 experiment knob, read once per process: `RINGLINE_EXP_FLUSH_SLOTS`,
+/// or 0 (off) when unset or unparsable.
+fn exp_flush_slots() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("RINGLINE_EXP_FLUSH_SLOTS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
 }
 
 #[cfg(test)]

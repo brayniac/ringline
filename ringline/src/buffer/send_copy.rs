@@ -117,6 +117,9 @@ pub struct SendCopyPool {
     // marked slots in use plus the unfilled remainder of passing
     // reservations. Never more than the slots in use (`debug_assert`ed).
     passing_held: usize,
+    /// RINGLINE-55 experiment: slots `alloc_raw_reserved` has handed out
+    /// since the event loop last read and reset it.
+    pub(crate) exp_raw_allocs: usize,
     // The largest `passing_held` has been.
     passing_peak: usize,
     // Set between `begin_passing` and `end_passing`: every slot and
@@ -163,6 +166,7 @@ impl SendCopyPool {
             reserved: 0,
             passing: Vec::new(),
             passing_held: 0,
+            exp_raw_allocs: 0,
             passing_peak: 0,
             marking: false,
             owner: vec![SlotOwner::NONE; n],
@@ -538,6 +542,7 @@ impl SendCopyPool {
             return None;
         }
         let idx = self.pop_reserved(r);
+        self.exp_raw_allocs += 1;
         let offset = idx as usize * self.slot_size as usize;
         self.slot_offset[idx as usize] = 0;
         self.slot_remaining[idx as usize] = 0;
