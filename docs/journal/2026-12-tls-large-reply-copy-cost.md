@@ -60,12 +60,16 @@ interleaved.
 Prediction (written first): H1 predicts kcyc/req falls as N shrinks, by
 5-12% at 64 KiB. It is refuted if 64 KiB is within the floor or higher.
 
-| send_chunk | req/s | kcyc/req | kins/req | runs |
+| send_chunk | req/s | kcyc/req | kins/req | spread of kcyc/req |
 |---|---|---|---|---|
-| 0 (one send) | RESULT | RESULT | RESULT | |
-| 256 KiB | RESULT | RESULT | RESULT | |
-| 64 KiB | RESULT | RESULT | RESULT | |
-| 16 KiB | RESULT | RESULT | RESULT | |
+| 0 (one send) | 3074 | 6129 | 3773 | 1.6% |
+| 256 KiB | 2949 | 6343 (+3.5%) | 3827 | 0.3% |
+| 64 KiB | 2814 | 6709 (+9.5%) | 3971 | 1.0% |
+| 16 KiB | 2682 | 7306 (+19%) | 4691 | 0.9% |
+
+Medians of 2 runs per cell (reps 0 and 1; reps 2 and 3 were cancelled for
+rack time once the trend was many floors wide). Experiments: `01a24c00-dde7`
+to `01a24c00-e0ec`, listed in the pull request.
 
 Every chunk size cost more, and more as the chunk shrank. Instructions per
 request rose with the number of chunks: each awaited chunk is one more
@@ -111,12 +115,19 @@ Prediction (written first): chunk 64K with N = 4 below chunk 64K with N = 0 by
 more than the floor; a smaller effect at chunk 0, where one task seals a whole
 1 MiB, more than L2, before any copy.
 
-| send_chunk | flush every | req/s | kcyc/req | kins/req | runs |
+| send_chunk | flush every | req/s | kcyc/req | kins/req | spread of kcyc/req |
 |---|---|---|---|---|---|
-| 0 | off | RESULT | RESULT | RESULT | |
-| 0 | 4 slots | RESULT | RESULT | RESULT | |
-| 64 KiB | off | RESULT | RESULT | RESULT | |
-| 64 KiB | 4 slots | RESULT | RESULT | RESULT | |
+| 0 | off | 3108 | 6078 | 3775 | 0.2% |
+| 0 | 4 slots | 3136 (+0.9%) | 5961 (−1.9%) | 3742 | 0.1% |
+| 64 KiB | off | 2826 | 6703 | 3976 | 0.2% |
+| 64 KiB | 4 slots | 3100 (+9.7%) | 6170 (−7.9%) | 3951 | 0.5% |
+
+Medians of 2 runs per cell (experiments `01a24c63-78cd` to `01a24c63-7b53`).
+Instructions per request moved by under 1% in both pairs, so the cycles saved
+are stalls, as a cache explanation requires. The prediction held, including
+the smaller effect at chunk 0. The submit inside the pass did not recover what
+chunking costs (64 KiB with the flush is still 1.5% above one send without
+it), because the awaited chunks' extra instructions remain.
 
 ## Outcome
 
