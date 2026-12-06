@@ -145,19 +145,30 @@ Prediction (written first): about −2% kcyc/req at 1 MiB; several percent at
 64 KiB, whose ~64 KiB-per-task sealing in a pass is the case the submit
 breaks up; 256 B and 4 KiB within the floor.
 
-| value | control kcyc/req | change kcyc/req | kcyc/req | req/s | earlier floor (kcyc/req, req/s) |
+| value | control kcyc/req | change kcyc/req | kcyc/req | req/s | earlier 4-run floor (kcyc/req, req/s) |
 |---|---|---|---|---|---|
-| 256 B | 60.25 | 60.39 | +0.2% | −0.6% | 1.2%, 0.5% |
-| 4 KiB | 85.08 | 84.97 | −0.1% | −0.6% | 1.2%, 0.6% |
-| 64 KiB | 408.7 | 388.2 | −5.0% | +5.3% | 0.7%, 0.8% |
-| 1 MiB | 6067 | 5957 | −1.8% | +1.2% | 1.1%, 1.2% |
+| 256 B | 60.25 | 60.56 | +0.5% | −0.8% | 1.2%, 0.5% |
+| 4 KiB | 84.77 | 84.77 | 0.0% | −0.6% | 1.2%, 0.6% |
+| 64 KiB | 408.7 | 388.1 | −5.0% | +5.2% | 0.7%, 0.8% |
+| 1 MiB | 6068 | 5982 | −1.4% | +0.8% | 1.1%, 1.2% |
 
-One run of the change per value, against 1 control run (2 at 256 B and
-64 KiB, with spreads of 0.4% and 0.1%). Reps 1-3 were queued: experiment IDs
-are in the pull request. The floors are the earlier study's 4-rep spreads for
-the same cells. The 64 KiB and 1 MiB changes are several floors wide and as
-predicted. At 256 B and 4 KiB, kcyc/req is within the floor, and req/s is at
-the edge of it.
+Medians of 2 runs per cell (reps 0 and 1); spreads within a cell were at most
+0.9%. Reps 2 and 3 were queued, with IDs in the pull request. The floors are
+the earlier study's 4-run spreads for the same cells. In rep 0 the four
+control arms ran one after another before the four change arms, because the
+change's binaries had not been uploaded and its arms were resubmitted; rep 1
+was interleaved.
+
+At 64 KiB and 1 MiB the change is as predicted. At 64 KiB it is several
+floors wide; at 1 MiB it is just past the floor in kcyc/req (−1.4% against
+1.1%) and inside it in req/s. At 256 B and 4 KiB, cycles per request did not
+change, and requests per second were 0.8% and 0.6% lower. That exceeds the
+2-run spreads and, at 256 B, the earlier 0.5% floor. I don't know the cause.
+By the code, a pass at these sizes seals far less than 64 KiB, so the
+mid-pass submit should almost never fire. The pass resets the count at its
+start, and 32 replies of 256 B seal about 8 KiB. What remains per task is
+one comparison. A counter of mid-pass submits, and reps 2-3, would separate
+a real cost from run-to-run noise and code-layout effects.
 
 ## Outcome
 
@@ -172,8 +183,10 @@ the edge of it.
   once 64 KiB of records are sealed lowered cycles per request without
   changing instructions per request. dce17b90 does this by default.
 - The gap to tokio at 1 MiB is mostly still there. At 64 KiB the change closes about a third of the
-  gap to tokio (408.7 → 388.2 kcyc/req against tokio's about 352 in the
-  earlier study). At 1 MiB it closes about a tenth (6067 → 5957 against 4970).
+  gap to tokio (408.7 → 388.1 kcyc/req against tokio's about 352 in the
+  earlier study). At 1 MiB it closes under a tenth (6068 → 5982 against 4970).
+- At 256 B and 4 KiB, requests per second were 0.6-0.8% lower with cycles
+  per request unchanged (2 runs). This is unexplained; see experiment 3.
 
 ## Lessons / open questions
 

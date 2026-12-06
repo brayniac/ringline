@@ -619,8 +619,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   its own reply.
   Measured on a cache server with TLS replies, 4 workers and 128 connections:
   5% fewer cycles per request and 5% more requests per second at 64 KiB
-  replies, about 2% and 1% at 1 MiB, and no change past run-to-run noise at
-  256 B and 4 KiB.
+  replies, and 1.4% fewer cycles per request at 1 MiB. At 256 B and 4 KiB
+  cycles per request did not change, and requests per second were 0.6-0.8%
+  lower in 2 runs, for a reason not yet found.
 
 - mio: a TLS connection's ciphertext is received by the mio backend directly
   into the TLS engine's buffer, through the same receive operations as a
