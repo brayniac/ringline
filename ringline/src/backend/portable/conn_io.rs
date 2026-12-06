@@ -449,6 +449,10 @@ impl DriverIo for Driver {
         self.backend_conns[conn_index as usize].close_notify_queued
     }
 
+    fn conn_is_tls(&self, conn_index: u32) -> bool {
+        self.tls_table.as_ref().is_some_and(|t| t.has(conn_index))
+    }
+
     /// This driver records connection errors only in the executor.
     #[inline]
     fn recorded_conn_error(&self, _conn_index: u32, _generation: u32) -> Option<io::Error> {

@@ -1321,7 +1321,11 @@ impl ConnCtx {
     /// See [`SendHalf::send_backpressured`].
     pub(crate) fn send_backpressured<'a>(&self, data: &'a [u8]) -> BackpressuredSend<'a> {
         BackpressuredSend {
-            state: BackpressuredState::Admitting(self.send_admitted(data)),
+            state: BackpressuredState::Start,
+            conn_index: self.conn_index,
+            generation: self.generation,
+            rest: data,
+            settled: 0,
             _not_send: PhantomData,
         }
     }
@@ -4413,10 +4417,31 @@ impl Drop for BatchAdmission<'_> {
 
 // ── BackpressuredSend ────────────────────────────────────────────────
 
+/// The most plaintext a [`BackpressuredSend`] on a TLS connection seals at a
+/// time, once its message is longer than twice this. Each piece is admitted,
+/// sealed and settled before the next is sealed, so a long reply's records
+/// are sealed shortly before the kernel copies them, and do not wait in the
+/// send pool for the socket after leaving the CPU cache (RINGLINE-55).
+pub(crate) const TLS_SEND_PIECE: usize = 64 * 1024;
+
+/// The length of the next piece of a [`BackpressuredSend`] with `rest` bytes
+/// left: all of them, unless the connection is TLS and more than two pieces'
+/// worth remain, so a message is never split into a short final piece.
+fn backpressured_piece(tls: bool, rest: usize) -> usize {
+    if tls && rest > 2 * TLS_SEND_PIECE {
+        TLS_SEND_PIECE
+    } else {
+        rest
+    }
+}
+
 /// Where a [`BackpressuredSend`] is: waiting for admission, then for the
-/// send to settle.
+/// send to settle, once per piece.
 enum BackpressuredState<'a> {
-    /// Waiting in the FIFO, or not yet polled.
+    /// Not yet polled, or between pieces: the next piece is chosen on the
+    /// next poll.
+    Start,
+    /// Waiting in the FIFO.
     Admitting(Admission<'a>),
     /// Admitted and queued; waiting for the backend to settle it.
     Settling(SendCompletion),
@@ -4517,6 +4542,12 @@ enum BackpressuredState<'a> {
 #[must_use = "a send_backpressured future does nothing until polled"]
 pub struct BackpressuredSend<'a> {
     state: BackpressuredState<'a>,
+    conn_index: u32,
+    generation: u32,
+    /// The bytes no piece has taken yet.
+    rest: &'a [u8],
+    /// What the settled pieces reported.
+    settled: u32,
     /// Keeps the type `!Send` whatever its states hold: a poll on another
     /// worker would index that worker's tables.
     _not_send: PhantomData<*const ()>,
@@ -4536,6 +4567,22 @@ impl Future for BackpressuredSend<'_> {
         loop {
             match &mut this.state {
                 BackpressuredState::Done => panic!("BackpressuredSend polled after completion"),
+                BackpressuredState::Start => {
+                    let conn_index = this.conn_index;
+                    let tls =
+                        try_with_state(|driver, _| driver.conn_is_tls(conn_index)).unwrap_or(false);
+                    let (piece, rest) = this
+                        .rest
+                        .split_at(backpressured_piece(tls, this.rest.len()));
+                    this.rest = rest;
+                    this.state = BackpressuredState::Admitting(Admission {
+                        conn_index,
+                        generation: this.generation,
+                        data: piece,
+                        state: AdmissionState::Fresh,
+                        _not_send: PhantomData,
+                    });
+                }
                 BackpressuredState::Admitting(admission) => match Pin::new(admission).poll(cx) {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Err(e)) => {
@@ -4548,9 +4595,13 @@ impl Future for BackpressuredSend<'_> {
                 },
                 BackpressuredState::Settling(sent) => match Pin::new(sent).poll(cx) {
                     Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(n)) if !this.rest.is_empty() => {
+                        this.settled += n;
+                        this.state = BackpressuredState::Start;
+                    }
                     Poll::Ready(result) => {
                         this.state = BackpressuredState::Done;
-                        return Poll::Ready(result);
+                        return Poll::Ready(result.map(|n| this.settled + n));
                     }
                 },
             }

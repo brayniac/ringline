@@ -647,6 +647,10 @@ impl DriverIo for Driver {
             .is_some_and(|t| t.close_notify_sent(conn_index))
     }
 
+    fn conn_is_tls(&self, conn_index: u32) -> bool {
+        self.tls_table.as_ref().is_some_and(|t| t.has(conn_index))
+    }
+
     fn recorded_conn_error(&self, conn_index: u32, generation: u32) -> Option<io::Error> {
         let conn = self.connections.get(conn_index)?;
         if conn.generation != generation {
