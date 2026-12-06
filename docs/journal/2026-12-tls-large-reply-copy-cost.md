@@ -1,10 +1,11 @@
 # TLS large replies: why ringline's copies cost more per byte than tokio-rustls'
 
-- **Status:** open. Hypotheses 1 and 2 as stated are refuted or unsupported. A narrower
-  mechanism (H1') is supported by single runs pending repeats; no runtime change
-  has been made beyond an experiment-only knob.
-- **Span:** Dec 2026 · RINGLINE-55 · experiment commit 89c000c9 (not for merging)
-  · SystemsLab context `01a23e97-0c6d-7088-8562-f507969fc5ec`
+- **Status:** closed. Hypothesis 1 as stated is refuted and hypothesis 2 is not
+  supported. A narrower mechanism (H1') is supported. The change it led to,
+  dce17b90 (a ring submit inside the task pass after 64 KiB of sealed TLS
+  records), closes part of the gap at 64 KiB and 1 MiB.
+- **Span:** Dec 2026 · RINGLINE-55 · experiment commit 89c000c9, superseded by
+  dce17b90 · SystemsLab context `01a23e97-0c6d-7088-8562-f507969fc5ec`
 
 ## Goal
 
@@ -129,10 +130,70 @@ the smaller effect at chunk 0. The submit inside the pass did not recover what
 chunking costs (64 KiB with the flush is still 1.5% above one send without
 it), because the awaited chunks' extra instructions remain.
 
+### Experiment 3: the change itself
+
+dce17b90 replaces the experiment knob. `SendCopyPool::set_filled`, which both
+TLS engines call with each slot's ciphertext length, adds the length to a
+count. `poll_ready_tasks` calls `ring.flush()` before polling the next task
+once the count reaches `SUBMIT_AFTER_SEALED` (64 KiB), and resets it. Bytes,
+not slots, so 256 B replies cost at most one extra `io_uring_enter` per 256
+replies. The control is upstream a57aa470 (bins-rl55a2) and the treatment
+dce17b90 (bins-rl55c). Both `cachebench-ringline` binaries were built the
+same way on the same host, and the other binaries are identical.
+
+Prediction (written first): about −2% kcyc/req at 1 MiB; several percent at
+64 KiB, whose ~64 KiB-per-task sealing in a pass is the case the submit
+breaks up; 256 B and 4 KiB within the floor.
+
+| value | control kcyc/req | change kcyc/req | kcyc/req | req/s | earlier floor (kcyc/req, req/s) |
+|---|---|---|---|---|---|
+| 256 B | 60.25 | 60.39 | +0.2% | −0.6% | 1.2%, 0.5% |
+| 4 KiB | 85.08 | 84.97 | −0.1% | −0.6% | 1.2%, 0.6% |
+| 64 KiB | 408.7 | 388.2 | −5.0% | +5.3% | 0.7%, 0.8% |
+| 1 MiB | 6067 | 5957 | −1.8% | +1.2% | 1.1%, 1.2% |
+
+One run of the change per value, against 1 control run (2 at 256 B and
+64 KiB, with spreads of 0.4% and 0.1%). Reps 1-3 were queued: experiment IDs
+are in the pull request. The floors are the earlier study's 4-rep spreads for
+the same cells. The 64 KiB and 1 MiB changes are several floors wide and as
+predicted. At 256 B and 4 KiB, kcyc/req is within the floor, and req/s is at
+the edge of it.
+
 ## Outcome
 
-PENDING
+- Hypothesis 1 as stated is refuted. Bounding each connection's sealed but
+  uncopied bytes to tokio-rustls' 64 KiB left the kernel copy at 3x tokio's
+  cost per byte, and the awaited pieces cost 3.5-19% more cycles per request.
+- Hypothesis 2 is not supported. The pool is already LIFO, and the copy into
+  just-released slots got more expensive per byte, not less.
+- The mechanism found is that a worker submits its ring once per task pass.
+  Every ready task seals its reply before the kernel copies any of them, and
+  the sealed records leave the L2 cache in between. Submitting inside the pass
+  once 64 KiB of records are sealed lowered cycles per request without
+  changing instructions per request. dce17b90 does this by default.
+- The gap to tokio at 1 MiB is mostly still there. At 64 KiB the change closes about a third of the
+  gap to tokio (408.7 → 388.2 kcyc/req against tokio's about 352 in the
+  earlier study). At 1 MiB it closes about a tenth (6067 → 5957 against 4970).
 
 ## Lessons / open questions
 
-PENDING
+- A per-byte cost difference with equal byte counts pointed at cache, and the
+  first suggested mechanism (per-connection gap) was the wrong grain. The
+  profile of the experiment that bounded it is what showed this: the variable
+  moved and the copy cost hardly did.
+- The submit point is a lever on cache behaviour as well as on syscall count.
+  `flush()` after the pass was placed to save `io_uring_enter` calls; with
+  large sends that batching costs cache misses in `tcp_sendmsg`.
+- Not tested: thresholds other than 4 slots (stand-in) and 64 KiB (change);
+  whether a `Config` knob is worth having; plaintext copy sends, which go
+  through `copy_in`, not `set_filled`, and are not counted; the mio backend
+  and the `ringline_uring_backend` build, which this change does not touch.
+- What remains at 1 MiB: a whole reply is sealed in one call, 1 MiB against a
+  512 KiB L2, and its second and third `sendmsg` runs are pushed from earlier
+  completions, after the socket has room. Sealing later needs the plaintext
+  kept until then, which `send` cannot do. `send_backpressured` could do it,
+  but another send on the connection can be admitted between pieces, since
+  the future does not borrow the `SendHalf` (prototype fd02e2c8, reverted in
+  e94c2b19).
+- Reopen hypothesis 2 on a host with LLC-miss counters (vPMU or bare metal),
+  measuring misses in the copy into the slot directly.
