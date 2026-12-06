@@ -117,9 +117,10 @@ pub struct SendCopyPool {
     // marked slots in use plus the unfilled remainder of passing
     // reservations. Never more than the slots in use (`debug_assert`ed).
     passing_held: usize,
-    /// RINGLINE-55 experiment: slots `alloc_raw_reserved` has handed out
-    /// since the event loop last read and reset it.
-    pub(crate) exp_raw_allocs: usize,
+    // Bytes recorded by `set_filled` (TLS ciphertext sealed into slots)
+    // since the io_uring task pass last submitted the ring; see
+    // `take_sealed_bytes`.
+    sealed_bytes: usize,
     // The largest `passing_held` has been.
     passing_peak: usize,
     // Set between `begin_passing` and `end_passing`: every slot and
@@ -166,7 +167,7 @@ impl SendCopyPool {
             reserved: 0,
             passing: Vec::new(),
             passing_held: 0,
-            exp_raw_allocs: 0,
+            sealed_bytes: 0,
             passing_peak: 0,
             marking: false,
             owner: vec![SlotOwner::NONE; n],
@@ -450,6 +451,23 @@ impl SendCopyPool {
         debug_assert!(len <= self.slot_size);
         self.slot_offset[i] = 0;
         self.slot_remaining[i] = len;
+        self.sealed_bytes += len as usize;
+    }
+
+    /// The bytes recorded by [`set_filled`](Self::set_filled) since the last
+    /// call, which resets the count. The io_uring task pass uses it to submit
+    /// the ring once tasks have sealed `SUBMIT_AFTER_SEALED` bytes of TLS
+    /// records, so the kernel copies them before later tasks' sealing evicts
+    /// them from the cache.
+    #[cfg_attr(not(has_io_uring), allow(dead_code))]
+    pub(crate) fn take_sealed_bytes(&mut self) -> usize {
+        std::mem::take(&mut self.sealed_bytes)
+    }
+
+    /// The bytes recorded by `set_filled` since the last `take_sealed_bytes`.
+    #[cfg_attr(not(has_io_uring), allow(dead_code))]
+    pub(crate) fn sealed_bytes(&self) -> usize {
+        self.sealed_bytes
     }
 
     /// Promise `n` slots to the caller without popping them. Fails without
@@ -542,7 +560,6 @@ impl SendCopyPool {
             return None;
         }
         let idx = self.pop_reserved(r);
-        self.exp_raw_allocs += 1;
         let offset = idx as usize * self.slot_size as usize;
         self.slot_offset[idx as usize] = 0;
         self.slot_remaining[idx as usize] = 0;
@@ -1330,6 +1347,29 @@ mod tests {
 
     /// A pool that does not track passing slots (the `Strict` order) counts
     /// nothing, whatever it allocates.
+    /// `set_filled` adds each slot's filled length to the sealed count, and
+    /// `take_sealed_bytes` returns the total and starts it again from zero.
+    #[test]
+    fn set_filled_counts_sealed_bytes_until_taken() {
+        let mut pool = SendCopyPool::new(4, 64);
+        let mut r = pool.reserve_slots(SlotOwner::NONE, 3).unwrap();
+        let (a, _, _) = pool.alloc_raw_reserved(&mut r).unwrap();
+        let (b, _, _) = pool.alloc_raw_reserved(&mut r).unwrap();
+        assert_eq!(pool.sealed_bytes(), 0, "allocating seals nothing");
+        pool.set_filled(a, 64);
+        pool.set_filled(b, 10);
+        assert_eq!(pool.sealed_bytes(), 74);
+        assert_eq!(pool.take_sealed_bytes(), 74);
+        assert_eq!(pool.sealed_bytes(), 0);
+        let (c, _, _) = pool.alloc_raw_reserved(&mut r).unwrap();
+        pool.set_filled(c, 5);
+        assert_eq!(pool.take_sealed_bytes(), 5);
+        pool.release_reservation(r);
+        for slot in [a, b, c] {
+            pool.release(slot);
+        }
+    }
+
     #[test]
     fn an_untracked_pool_counts_no_passing_slots() {
         let mut pool = SendCopyPool::new(4, 8);

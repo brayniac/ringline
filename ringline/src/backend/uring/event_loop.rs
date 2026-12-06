@@ -844,17 +844,23 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
         let initial_len = executor.ready_queue.len();
 
-        // RINGLINE-55 experiment: with RINGLINE_EXP_FLUSH_SLOTS=N, submit
-        // the SQEs pushed so far once tasks in this pass have sealed N or
-        // more send-pool slots since the last such submit, so the kernel
-        // copies sealed TLS records before later tasks evict them from cache.
-        let flush_slots = exp_flush_slots();
-        driver.send_copy_pool.exp_raw_allocs = 0;
+        // Sealing done before this pass is submitted by the flush that
+        // follows the pass, so it does not count towards a flush inside it.
+        driver.send_copy_pool.take_sealed_bytes();
 
         let mut i = 0;
         while i < executor.ready_queue.len() {
-            if flush_slots != 0 && driver.send_copy_pool.exp_raw_allocs >= flush_slots {
-                driver.send_copy_pool.exp_raw_allocs = 0;
+            // Once the tasks polled so far have sealed `SUBMIT_AFTER_SEALED`
+            // bytes of TLS records, submit the ring before polling the next
+            // one. The sends are copied by the kernel inside this
+            // `io_uring_enter`, while their records are still in the cache;
+            // left to the flush after the pass, they would be copied after
+            // every ready task had sealed its own (RINGLINE-55,
+            // docs/journal/2026-12-tls-large-reply-copy-cost.md).
+            if driver.send_copy_pool.sealed_bytes() >= SUBMIT_AFTER_SEALED {
+                driver.send_copy_pool.take_sealed_bytes();
+                // A refused submit leaves the SQEs queued for the flush after
+                // the pass, as it does there.
                 let _ = driver.ring.flush();
             }
             let raw_id = executor.ready_queue[i];
@@ -5048,17 +5054,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     }
 }
 
-/// RINGLINE-55 experiment knob, read once per process: `RINGLINE_EXP_FLUSH_SLOTS`,
-/// or 0 (off) when unset or unparsable.
-fn exp_flush_slots() -> usize {
-    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("RINGLINE_EXP_FLUSH_SLOTS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0)
-    })
-}
+/// TLS record bytes sealed in one task pass after which the pass submits the
+/// ring before polling its next task. Measured at TLS 1 MiB replies with
+/// 4 workers and 128 connections: submitting after every 4 slots (64 KiB of
+/// records) lowered cycles per request by 7.9% when replies were sent in
+/// 64 KiB pieces and by 1.9% when each was one send.
+const SUBMIT_AFTER_SEALED: usize = 64 * 1024;
 
 #[cfg(test)]
 mod tests {
