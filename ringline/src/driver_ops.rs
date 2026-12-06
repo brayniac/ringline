@@ -430,9 +430,6 @@ pub(crate) trait DriverIo {
     /// are refused.
     fn close_notify_queued(&self, conn_index: u32) -> bool;
 
-    /// Whether `conn_index` has TLS state.
-    fn conn_is_tls(&self, conn_index: u32) -> bool;
-
     /// An error the driver recorded for `conn_index` of `generation` outside
     /// the executor's receive errors: on io_uring, the error a hangup peek
     /// took from the socket, or the failed send's error while the connection
