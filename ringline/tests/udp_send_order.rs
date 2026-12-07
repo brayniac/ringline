@@ -167,7 +167,14 @@ fn udp_send_order_with_a_full_send_buffer() {
         .pin_to_core(false)
         .max_connections(16)
         .send_pool(1024, 2048)
-        .udp_send_slots(256)
+        // `UDP_SEND_ORDER_SLOTS` overrides the send slots (RINGLINE-48: one
+        // slot keeps order without any change to the driver).
+        .udp_send_slots(
+            std::env::var("UDP_SEND_ORDER_SLOTS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(256),
+        )
         .standalone_task_capacity(16)
         .build()
         .expect("valid config");

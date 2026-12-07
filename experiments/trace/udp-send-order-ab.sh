@@ -13,13 +13,15 @@ set -u -o pipefail
 
 # one LABEL VARIANT PREFIX: one run; VARIANT is asis, asis2, ordered
 # (queue), linked (queue and link chains), adaptive (links after an
-# -EAGAIN) or std.
+# -EAGAIN), slots1 (as-is with one send slot) or std. VARIANTS overrides the
+# ringline variants a round runs after asis, ordered, asis2.
 one() {
 	local label=$1 variant=$2 prefix=$3 envs="UDP_SEND_ORDER_COUNT=$COUNT"
 	case $variant in
 	ordered) envs="$envs RINGLINE_UDP_ORDERED=1" ;;
 	linked) envs="$envs RINGLINE_UDP_ORDERED=2" ;;
 	adaptive) envs="$envs RINGLINE_UDP_ORDERED=3" ;;
+	slots1) envs="$envs UDP_SEND_ORDER_SLOTS=1" ;;
 	std) envs="$envs UDP_SEND_ORDER_STD=1" ;;
 	esac
 	env $envs $prefix "$BIN" --ignored --nocapture udp_send_order_with_a_full_send_buffer 2>&1 |
@@ -29,11 +31,10 @@ one() {
 # round LABEL PREFIX WITH_STD I
 round() {
 	local label=$1 prefix=$2 with_std=$3 i=$4
-	one "$label run=$i" asis "$prefix"
-	one "$label run=$i" ordered "$prefix"
-	one "$label run=$i" asis2 "$prefix"
-	one "$label run=$i" linked "$prefix"
-	one "$label run=$i" adaptive "$prefix"
+	local v
+	for v in ${VARIANTS:-asis ordered asis2 linked adaptive}; do
+		one "$label run=$i" "$v" "$prefix"
+	done
 	if [ "$with_std" = 1 ]; then one "$label run=$i" std "$prefix"; fi
 }
 

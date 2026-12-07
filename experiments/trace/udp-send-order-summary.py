@@ -21,7 +21,7 @@ for line in (open(f) for f in sys.argv[1:]) if sys.argv[1:] else [sys.stdin]:
         rows[(m.group(1), m.group(2))].append(kv)
 
 order = ["noq", "pin-noq", "tbf", "pin"]
-variants = ["asis", "asis2", "ordered", "linked", "adaptive", "std"]
+variants = ["asis", "asis2", "ordered", "linked", "adaptive", "slots1", "std"]
 print(f"{'case':8} {'variant':8} {'runs':>4} {'received':>9} {'inversions':>10} {'share':>7} "
       f"{'max_disp':>8} {'send_ms mean [min-max]':>24} {'krate/s mean [min-max]':>24}")
 for c in order:
