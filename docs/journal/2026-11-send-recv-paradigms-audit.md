@@ -2048,6 +2048,12 @@ reading otherwise.
   Owner decision (2026-12-04): measure first; do not change send ordering.
   Measured by RINGLINE-18 on Linux 6.12 and 7.1: with a full send buffer,
   sends from one socket arrive out of order. See its section at the end.
+
+  Evaluated by RINGLINE-48 (2026-12-07): mechanism traced (io_uring parks a
+  send refused for room on its internal poll and retries it after later
+  sends), and a queue, link chains, an adaptive mix and one send slot
+  measured. Recommendation: keep as-is; see its section at the end. No
+  owner decision recorded yet.
 - **L15** The `UdpSocket` rustdoc (`io.rs:5346–5347`) recommends `send_to`
   from inside a `with_datagram` closure. That call makes a second
   `&mut Driver` from the thread-local pointer while the first is still in
@@ -2695,7 +2701,7 @@ findings are unaffected.
 | L11 | Open | connected UDP sockets are armed with `RecvUdp` (`backend/uring/driver.rs:3543–3547`) |
 | L12 | Fixed, #1040 | probe before removing; own file removed when the acceptor exits |
 | L13 | Open; decided by the owner on 2026-12-04 (defer the error) and implemented by RINGLINE-18 | `DATAGRAMS_SENT` counted at submit (`backend/uring/driver.rs:3416–3418`) |
-| L14 | Open; measured by RINGLINE-18 (reorders with a full send buffer); documented in the `send_to` rustdoc by owner decision; RINGLINE-48 evaluates keeping order | each `udp_send_to` is its own SQE with no link or queue (`backend/uring/driver.rs:3342–3480`) |
+| L14 | Open; measured by RINGLINE-18 (reorders with a full send buffer); documented in the `send_to` rustdoc by owner decision; RINGLINE-48 evaluated keeping order (recommends as-is) | each `udp_send_to` is its own SQE with no link or queue (`backend/uring/driver.rs:3342–3480`) |
 | L15 | Open | `runtime/io.rs:6865–6866` still recommends sending, through `split`, from inside `with_datagram`; `docs/send-writer-design.md:314` says it has not been checked |
 | L16 | Open; fixed later by RINGLINE-18 | the `setsockopt(SO_REUSEPORT)` result is discarded (`backend/uring/driver.rs:3188–3198`) |
 | L17 | Items 1 (#1041) and 2 (#1044) fixed, 3 in part (#1044: non-UTF-8 paths; abstract names still empty); 4 fixed (#1050, as F7) | `handle_connect` maps `EAGAIN` to `WouldBlock` (`backend/uring/event_loop.rs:4321`); `set_nodelay` on Unix descriptors (`backend/mio/event_loop.rs:637–639`); `from_utf8(..).unwrap_or("")` (`backend/sockaddr.rs:53–55`); portable `abort_connection` returns when `close_requested()` (as F7) |
