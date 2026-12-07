@@ -1,9 +1,9 @@
 #![allow(clippy::manual_async_fn)]
 //! A TLS send on io_uring takes the slots of its ciphertext bound before
 //! encrypting and returns the ones encryption did not use: the connection's
-//! peak held count (`conn_held_max`) reaches the bound, and straight after
-//! the send it holds the slots its ciphertext fills
-//! (`SendHalf::send_pool_held`).
+//! peak held count (`conn_held_max`) reaches the bound. Straight after the
+//! send it holds the slots its ciphertext fills (`SendHalf::send_pool_held`),
+//! or, for a send sealed in pieces, the whole bound (see `HELD`).
 //!
 //! io_uring only: on mio a plain TLS send queues an owned buffer and holds no
 //! send-pool slots.
