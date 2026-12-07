@@ -64,7 +64,8 @@ mutate() {
   RINGLINE_STUB_ENGINE=1 cargo clippy --locked -p ringline -- -D warnings; echo "gate_clippy_stub=$?"
   RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p ringline; echo "gate_doc=$?"
   cargo test --locked -p ringline > /home/anvil/test.out 2>&1; echo "gate_test_uring=$?"
-  grep -E '^test result|FAILED|panicked' /home/anvil/test.out | head -60
+  grep -E 'FAILED|panicked|^failures:|^    [a-z_:]+$|error\[|^error' /home/anvil/test.out | head -80
+  grep -c '^test result: ok' /home/anvil/test.out
   cargo test --locked -p ringline --features tls-buffered --lib tls > /home/anvil/test-buf.out 2>&1; echo "gate_test_tls_buffered=$?"
   grep -E '^test result|FAILED|panicked' /home/anvil/test-buf.out | head -20
   grep -E 'piecewise|piece_len|two_pieces|behind_a_tail|releases_a_tls_tail' /home/anvil/test.out | head -20
