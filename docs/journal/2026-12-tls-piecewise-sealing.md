@@ -1,6 +1,6 @@
 # TLS large replies: sealing one send in pieces
 
-- **Status:** open. Prototype built; measurement pending.
+- **Status:** open. Prototype built and verified on io_uring; measurement queued.
 - **Span:** Dec 2026 · RINGLINE-56 · prototype 96742917 on edf6de24 (RINGLINE-55) ·
   SystemsLab contexts `01a24ef9-ce2f-701b-bc64-5aa913a211a9` (io_uring gate) and
   `01a23e97-0c6d-7088-8562-f507969fc5ec` (cachebench arms)
@@ -113,7 +113,37 @@ and 1.2% req/s at TLS 1 MiB).
 
 ## What happened
 
-(pending)
+### Verification
+
+The io_uring gate (`experiments/tls-piecewise-seal-verify.toml`) passed at
+b21b6a93, run `01a24f04-c567-717c-d314-a0b5498baa74`: fmt, clippy with
+`-D warnings` on io_uring, `force-mio`, `tls-buffered` and the stub engine,
+rustdoc, `cargo test -p ringline` on io_uring (Linux 6.12), and the lib TLS
+tests with `tls-buffered`.
+
+The unit tests are in `event_loop.rs` under "Piecewise TLS sealing". Each of
+five mutations, applied in the same run, turned its test red:
+
+| mutation | test that failed |
+|---|---|
+| seal the whole tail at the first completion | `piecewise_tls_send_seals_the_next_piece_on_completion` ("one completion seals one piece") |
+| never seal from the completion path | same test, same assertion |
+| a later send does not seal the tail first | `tls_send_behind_a_tail_follows_all_of_it` |
+| the send id rides on the first piece | `piecewise_tls_send_seals_the_next_piece_on_completion` ("settles after its last piece") |
+| teardown leaves the tail | `abort_releases_a_tls_tail` |
+
+The first gate run (`01a24ef9-dfcf-71c1-a2d1-29a512464bcc`) failed one existing
+integration test, `tests/tls_send_pool_held.rs`. It asserted that straight
+after a 147,556-byte send the connection holds the 10 slots its ciphertext
+fills. With piecewise sealing the tail keeps the rest of the 11-slot bound
+reserved until its last piece, so it holds 11. That is the intended
+behaviour, and the test now says so (72faa12b).
+
+### Measurement
+
+32 arms submitted on the pilot context (IDs in
+`experiments/tls-piecewise-arms/submitted-rl56.txt`). They were queued
+behind about 100 other arms when this entry was written.
 
 ## Outcome
 
