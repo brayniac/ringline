@@ -4,7 +4,8 @@
 # sends are overtaken. Run from the ringline checkout by
 # experiments/udp-send-order-ab.toml. Needs root via sudo.
 #
-# Env: ROUNDS, COUNT, RATE, OUT (results file), TRACE_OUT, BIN (test binary).
+# Env: ROUNDS, COUNT, RATE, TRACE_RATE, OUT (results file), TRACE_OUT,
+# BIN (test binary), TRACE_ONLY=1 to run only the traced runs.
 set -u -o pipefail
 : "${ROUNDS:=6}" "${COUNT:=200000}" "${RATE:=2gbit}" "${TRACE_RATE:=500mbit}"
 : "${OUT:=/home/anvil/order.out}" "${TRACE_OUT:=/home/anvil/trace.out}"
@@ -52,6 +53,7 @@ trace() {
 : >"$TRACE_OUT"
 sudo tc qdisc del dev lo root 2>/dev/null
 sudo tc qdisc show dev lo
+[ "${TRACE_ONLY:-0}" = 1 ] && ROUNDS=0
 for i in $(seq "$ROUNDS"); do
 	round noq "" 0 "$i"
 	round pin-noq "taskset -c 0" 0 "$i"

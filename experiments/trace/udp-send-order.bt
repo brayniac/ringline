@@ -57,7 +57,8 @@ kretprobe:udp_sendmsg
 {
 	$s = @seq[tid] - 1;
 	delete(@seq[tid]);
-	if ((int64)retval == -11) {
+	// udp_sendmsg returns an int: compare the low 32 bits.
+	if ((int32)retval == -11) {
 		@eagain = count();
 		@eag[$s] = @eag[$s] + 1;
 	} else {

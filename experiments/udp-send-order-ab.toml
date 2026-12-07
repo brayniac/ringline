@@ -52,6 +52,7 @@ patch_artifact = "set-me"
 rounds = "6"
 rate = "2gbit"
 trace_rate = "500mbit"
+trace_only = "0"
 count = "200000"
 
 [[jobs]]
@@ -123,9 +124,10 @@ echo 1 > /home/anvil/status
   BIN=$(cargo test --locked --release -q -p ringline --test udp_send_order --no-run --message-format=json | grep -o '"executable":"[^"]*"' | tail -1 | cut -d'"' -f4)
   echo "BIN=$BIN"
   [ -x "$BIN" ] || { echo "NO TEST BINARY"; exit 1; }
-  ROUNDS={rounds} COUNT={count} RATE={rate} TRACE_RATE={trace_rate} BIN="$BIN" bash experiments/trace/udp-send-order-ab.sh
+  ROUNDS={rounds} COUNT={count} RATE={rate} TRACE_RATE={trace_rate} TRACE_ONLY={trace_only} BIN="$BIN" bash experiments/trace/udp-send-order-ab.sh
   n=$(grep -c "^pin run=.* variant=linked .*udp-send-order:" /home/anvil/order.out)
-  [ "$n" -eq {rounds} ] && echo 0 > /home/anvil/status
+  if [ "{trace_only}" = 1 ]; then grep -q "^@sent" /home/anvil/trace.out && echo 0 > /home/anvil/status
+  else [ "$n" -eq {rounds} ] && echo 0 > /home/anvil/status; fi
 } 2>&1 | tee /home/anvil/run.log
 exit "$(cat /home/anvil/status)"
 '''
