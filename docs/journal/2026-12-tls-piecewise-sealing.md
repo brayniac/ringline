@@ -1,6 +1,7 @@
 # TLS large replies: sealing one send in pieces
 
-- **Status:** open. Prototype built and verified on io_uring; measurement queued.
+- **Status:** closed. NO-GO: at TLS 1 MiB the prototype is 14.4% slower in
+  req/s and costs 15.8% more cycles per request than its control.
 - **Span:** Dec 2026 · RINGLINE-56 · prototype 96742917 on edf6de24 (RINGLINE-55) ·
   SystemsLab contexts `01a24ef9-ce2f-701b-bc64-5aa913a211a9` (io_uring gate) and
   `01a23e97-0c6d-7088-8562-f507969fc5ec` (cachebench arms)
@@ -141,10 +142,66 @@ behaviour, and the test now says so (72faa12b).
 
 ### Measurement
 
-32 arms submitted on the pilot context (IDs in
-`experiments/tls-piecewise-arms/submitted-rl56.txt`). They were queued
-behind about 100 other arms when this entry was written.
+32 arms on the pilot context, 4 reps a side, interleaved (IDs in
+`experiments/tls-piecewise-arms/submitted-rl56.txt`, arm list
+`arms-rl56.json`). All 32 succeeded. Cells from bakeoff be41bca's
+`cachebench/rack/cells.py`; the verdict "real" means the difference of
+medians exceeds the larger of the two arms' spreads ((max-min)/median).
+BAKEOFF computed the same table independently.
+
+| value | arm | req/s | kcyc/req | kins/req | GET p99 us | cores |
+|---|---|---|---|---|---|---|
+| 256 B | control | 394,078 | 60.15 | 35.58 | 395 | 4.00 |
+| 256 B | piecewise | 393,460 | 60.52 | 35.74 | 397 | 4.00 |
+| 4 KiB | control | 291,124 | 83.76 | 53.70 | 559 | 3.99 |
+| 4 KiB | piecewise | 289,844 | 84.44 | 54.11 | 569 | 3.99 |
+| 64 KiB | control | 50,660 | 388.9 | 264.0 | 2,973 | 4.00 |
+| 64 KiB | piecewise | 50,774 | 386.8 | 264.3 | 2,702 | 4.00 |
+| 1 MiB | control | 3,136 | 6,000 | 3,751 | 31,719 | 4.00 |
+| 1 MiB | piecewise | 2,685 | 6,948 | 4,038 | 47,710 | 4.00 |
+
+Piecewise against control:
+
+| value | req/s | kcyc/req | kins/req | GET p99 |
+|---|---|---|---|---|
+| 256 B | -0.2% (within) | +0.6% (within) | +0.4% (real) | +0.5% (within) |
+| 4 KiB | -0.4% (within) | +0.8% (within) | +0.8% (within) | +1.8% (within) |
+| 64 KiB | +0.2% (within) | -0.6% (within) | +0.1% (within) | -9.1% (within) |
+| 1 MiB | -14.4% (real) | +15.8% (real) | +7.7% (real) | +50.4% (real) |
+
+The 64 KiB cell, where a reply is sealed whole, did not move, so the cost at
+1 MiB comes from piecewise sealing itself. The 1 MiB result is the opposite
+sign to the prediction (-5 to -12% kcyc/req), which refutes it.
+
+No counter or profile was captured. The cachebench server prints ring
+counters only when built with a logging feature, and `bins-rl56a` was not,
+so `op=tls_piece_sealed` and `op=submit_mid_drain` were not observed.
+`perf.folded` and `perf.txt` are empty in every run. That the mechanism
+engaged rests on the 1 MiB difference and on the knob's default
+(`tls_send_piece`, 64 KiB when `RINGLINE_EXP_TLS_PIECE` is unset).
 
 ## Outcome
 
-(pending)
+NO-GO for sealing a large TLS send one 64 KiB piece per send completion.
+
+Likely mechanism, from the code and not measured: the control queues a
+1 MiB reply's ~65 sealed slots at once, and `submit_coalesced_run` sends up
+to `MAX_IOVECS` (32) slots, about 512 KiB, per `sendmsg`, so a reply leaves
+in about 3 sends. The prototype has only one 64 KiB piece (4 slots) queued
+at a time and seals the next one only after that piece's CQE has been
+processed, so a reply takes about 16 sends, each waiting a completion round
+trip. The socket is given 64 KiB at a time, and per-connection throughput
+falls (p99 +50%). The instructions added (+287k per request) are larger
+than a 1 MiB memcpy accounts for, which fits the extra sends, completions
+and per-piece sealing setup more than the copy. A profile of a build with
+working `perf` would settle it.
+
+Reopen if a design keeps more than one piece in the kernel or queued while
+sealing the next, for example sealing piece N+1 when piece N is pushed
+rather than when it completes, or sizing pieces to the socket's free send
+buffer. Pieces larger than 64 KiB (`RINGLINE_EXP_TLS_PIECE`) were not
+measured; tokio's data puts most of the cache cost already at 256 KiB, so a
+256 KiB piece would recover little of what this was after.
+
+The prototype stays on brayniac/ringline branch `task/ringline-56`
+(21cecdd6); it is not merged.
