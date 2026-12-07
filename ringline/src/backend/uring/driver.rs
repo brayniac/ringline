@@ -56,6 +56,10 @@ pub(crate) struct UdpSendSlot {
     pub seq: u64,
 }
 
+/// Prototype (RINGLINE-48), mode 3: link chains in a row that must complete
+/// with no `-EAGAIN` before a socket's sends go out unlinked again.
+pub(crate) const UDP_CLEAN_CHAINS: u32 = 8;
+
 /// Prototype (RINGLINE-48), active when `Driver::udp_ordered` is not 0: keeps a
 /// socket's sends in the order `send_to` made them while the send buffer is
 /// full. Sends go out with `MSG_DONTWAIT`, so a send that finds no room
@@ -73,6 +77,11 @@ pub(crate) struct UdpSendSlot {
 /// rest of the chain with `-ECANCELED`, and those come back to `waiting`
 /// too. A socket then has at most one chain (or its head) in the kernel,
 /// and `send_to` holds every send made while one is.
+///
+/// Mode 3 (`RINGLINE_UDP_ORDERED=3`) behaves as mode 1 until a send gets
+/// `-EAGAIN`, then as mode 2 until [`UDP_CLEAN_CHAINS`] chains in a row
+/// complete with no `-EAGAIN`. Sends in flight when the first `-EAGAIN`
+/// arrives are unlinked, so that batch can still reorder.
 #[derive(Default)]
 pub(crate) struct UdpSendOrder {
     /// Sends pushed with `MSG_DONTWAIT` whose completions have not arrived.
@@ -90,6 +99,12 @@ pub(crate) struct UdpSendOrder {
     pub retry_queued: bool,
     /// The `UdpSendSlot::seq` of the next send.
     pub next_seq: u64,
+    /// Mode 3: whether sends go out as link chains, one at a time.
+    pub congested: bool,
+    /// Mode 3: whether a send of the chain in flight got `-EAGAIN`.
+    pub chain_dirty: bool,
+    /// Mode 3: chains in a row that completed with no `-EAGAIN`.
+    pub clean_chains: u32,
 }
 
 /// Size of the per-slot control-message buffer used for
@@ -1023,7 +1038,7 @@ pub(crate) struct Driver {
     /// backoff.
     pub(crate) udp_resend_retries: Vec<UserData>,
     /// Prototype (RINGLINE-48): keep UDP send order (`UdpSendOrder`): 0 off,
-    /// 1 queue, 2 queue and link chains. Set from `RINGLINE_UDP_ORDERED` at
+    /// 1 queue, 2 queue and link chains, 3 link chains after an `-EAGAIN`. Set from `RINGLINE_UDP_ORDERED` at
     /// driver construction.
     pub(crate) udp_ordered: u8,
     /// Prototype (RINGLINE-48): ordered sockets whose push the ring refused;
@@ -1421,6 +1436,7 @@ impl Driver {
             udp_ordered: match std::env::var("RINGLINE_UDP_ORDERED").as_deref() {
                 Ok("1") => 1,
                 Ok("2") => 2,
+                Ok("3") => 3,
                 _ => 0,
             },
             udp_order_retries: Vec::new(),
@@ -3221,6 +3237,7 @@ impl Driver {
         let hold = match self.udp_ordered {
             0 => false,
             1 => order.blocked,
+            3 if !order.congested => order.blocked,
             _ => {
                 order.blocked
                     || order.in_flight > 0
@@ -3302,7 +3319,9 @@ impl Driver {
             }
             return;
         }
-        let link = self.udp_ordered == 2;
+        let link = self.udp_ordered == 2
+            || (self.udp_ordered == 3 && self.udp_sockets[idx].order.congested);
+        self.udp_sockets[idx].order.chain_dirty = false;
         while let Some(&ud) = self.udp_sockets[idx].order.waiting.front() {
             let more = self.udp_sockets[idx].order.waiting.len() > 1;
             if self.push_udp_send(ud, true, link && more) {

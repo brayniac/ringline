@@ -84,7 +84,9 @@ kretprobe:udp_sendmsg
 			@maxeag = $e;
 			@have = (uint64)1;
 		}
-		delete(@eag[$s]);
+		if ($e > 0) {
+			delete(@eag[$s]);
+		}
 	}
 }
 

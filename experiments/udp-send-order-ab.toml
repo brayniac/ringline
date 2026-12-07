@@ -2,10 +2,13 @@
 # prototype: RINGLINE_UDP_ORDERED=1 ("ordered": MSG_DONTWAIT sends, a
 # per-socket queue in ringline behind the first -EAGAIN, one head send
 # waiting in the kernel) and =2 ("linked": the same, with the waiting sends
-# pushed as one IOSQE_IO_LINK chain and one chain in flight per socket).
+# pushed as one IOSQE_IO_LINK chain and one chain in flight per socket) and
+# =3 ("adaptive": as ordered until a send gets -EAGAIN, then as linked until
+# 8 chains in a row complete without one).
 # Runs tests/udp_send_order.rs (release build) through
 # experiments/trace/udp-send-order-ab.sh: {rounds} interleaved rounds of
-# as-is, ordered, as-is again (the A-vs-A floor), linked, in four cases: no qdisc
+# as-is, ordered, as-is again (the A-vs-A floor), linked, adaptive, in four
+# cases: no qdisc
 # and tbf on lo, each unpinned and under taskset -c 0; the tbf cases add a
 # blocking std sender per round. Then one bpftrace run per variant (tbf at
 # {trace_rate}, pinned and unpinned) of experiments/trace/udp-send-order.bt,
@@ -27,6 +30,11 @@
 #  - trace and receiver, linked: no sent-order inversions; receiver
 #    inversions at the std sender's level. Any would refute the claim that
 #    links plus one chain per socket keep order.
+#  (second run, 01a25262-092f, 6.12: linked kept order, 1 inversion in 1.2M
+#  unpinned and 0 pinned, but cost 43-49% sender time with no qdisc;
+#  "adaptive" was added for this run.)
+#  - adaptive: no-qdisc cases within the A-vs-A floor of as-is; tbf cases
+#    near linked, with a residue from the batch in flight at each switch.
 #  - throughput: no-qdisc cases within the A-vs-A floor (no -EAGAIN, the
 #    prototype adds a branch); tbf cases bounded by the 2 Gbit/s rate on both.
 #

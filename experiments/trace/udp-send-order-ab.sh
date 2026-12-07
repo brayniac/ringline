@@ -11,12 +11,14 @@ set -u -o pipefail
 : "${BIN:?test binary}"
 
 # one LABEL VARIANT PREFIX: one run; VARIANT is asis, asis2, ordered
-# (queue), linked (queue and link chains) or std.
+# (queue), linked (queue and link chains), adaptive (links after an
+# -EAGAIN) or std.
 one() {
 	local label=$1 variant=$2 prefix=$3 envs="UDP_SEND_ORDER_COUNT=$COUNT"
 	case $variant in
 	ordered) envs="$envs RINGLINE_UDP_ORDERED=1" ;;
 	linked) envs="$envs RINGLINE_UDP_ORDERED=2" ;;
+	adaptive) envs="$envs RINGLINE_UDP_ORDERED=3" ;;
 	std) envs="$envs UDP_SEND_ORDER_STD=1" ;;
 	esac
 	env $envs $prefix "$BIN" --ignored --nocapture udp_send_order_with_a_full_send_buffer 2>&1 |
@@ -30,6 +32,7 @@ round() {
 	one "$label run=$i" ordered "$prefix"
 	one "$label run=$i" asis2 "$prefix"
 	one "$label run=$i" linked "$prefix"
+	one "$label run=$i" adaptive "$prefix"
 	if [ "$with_std" = 1 ]; then one "$label run=$i" std "$prefix"; fi
 }
 
@@ -64,7 +67,7 @@ done
 if command -v bpftrace >/dev/null; then
 	sudo tc qdisc change dev lo root tbf rate "$TRACE_RATE" burst 64kb limit 8mb || echo "TC CHANGE FAILED"
 	sudo tc qdisc show dev lo
-	for v in asis ordered linked; do
+	for v in asis ordered linked adaptive; do
 		trace pin "$v" "taskset -c 0"
 		trace tbf "$v" ""
 	done

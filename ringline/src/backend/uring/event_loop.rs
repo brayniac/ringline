@@ -4281,12 +4281,30 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
         let refused_resend =
             result == -libc::ECONNREFUSED && slot.to_connected_peer && !slot.resent;
-        let cancelled_link = result == -libc::ECANCELED && self.driver.udp_ordered == 2;
+        let mode = self.driver.udp_ordered;
+        let cancelled_link = result == -libc::ECANCELED && mode >= 2;
         if result != -libc::EAGAIN && !refused_resend && !cancelled_link {
+            let order = &mut sock.order;
             if was_head {
-                sock.order.blocked = false;
+                order.blocked = false;
+            } else if mode == 3
+                && order.congested
+                && order.in_flight == 0
+                && !order.blocked
+                && !order.chain_dirty
+            {
+                order.clean_chains += 1;
+                if order.clean_chains >= crate::backend::uring::driver::UDP_CLEAN_CHAINS {
+                    order.congested = false;
+                    order.clean_chains = 0;
+                }
             }
             return false;
+        }
+        if result == -libc::EAGAIN {
+            sock.order.congested = true;
+            sock.order.chain_dirty = true;
+            sock.order.clean_chains = 0;
         }
         if refused_resend {
             slot.resent = true;
@@ -13769,6 +13787,42 @@ mod tests {
         assert_eq!(last.link, Link::None);
         el.test_dispatch_cqe(c, 8, 0);
         el.test_dispatch_cqe(d, 8, 0);
+        assert_eq!(el.driver.udp_sockets[0].sends_in_flight(), 0);
+    }
+
+    /// Prototype (RINGLINE-48), mode 3: sends go out unlinked until one gets
+    /// `-EAGAIN`; then sends made while one is in flight are held, as in
+    /// mode 2, until `UDP_CLEAN_CHAINS` chains in a row complete cleanly.
+    #[test]
+    fn adaptive_ordered_udp_sends_link_after_eagain() {
+        let mut el = udp_loop();
+        el.driver.udp_ordered = 3;
+        let peer: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
+        el.driver.udp_send_to(0, peer, b"datagram", None).unwrap();
+        let (a, _) = last_udp_sendmsg(&el).unwrap();
+        el.driver.udp_send_to(0, peer, b"datagram", None).unwrap();
+        let (b, _) = last_udp_sendmsg(&el).unwrap();
+        assert_ne!(a, b, "uncongested: b is pushed while a is in flight");
+
+        el.test_dispatch_cqe(a, -libc::EAGAIN, 0);
+        assert!(el.driver.udp_sockets[0].order.congested);
+        el.test_dispatch_cqe(b, 8, 0);
+        assert_eq!(last_udp_sendmsg(&el), Some((a, 0)), "a is the head");
+        el.test_dispatch_cqe(a, 8, 0);
+
+        // Each pass completes two chains of one send.
+        for _ in 0..crate::backend::uring::driver::UDP_CLEAN_CHAINS / 2 {
+            assert!(el.driver.udp_sockets[0].order.congested);
+            el.driver.udp_send_to(0, peer, b"datagram", None).unwrap();
+            let (u, _) = last_udp_sendmsg(&el).unwrap();
+            el.driver.ring.last_pushed = None;
+            el.driver.udp_send_to(0, peer, b"datagram", None).unwrap();
+            assert!(el.driver.ring.last_pushed.is_none(), "congested: held");
+            el.test_dispatch_cqe(u, 8, 0);
+            let (v, _) = last_udp_sendmsg(&el).unwrap();
+            el.test_dispatch_cqe(v, 8, 0);
+        }
+        assert!(!el.driver.udp_sockets[0].order.congested);
         assert_eq!(el.driver.udp_sockets[0].sends_in_flight(), 0);
     }
 
