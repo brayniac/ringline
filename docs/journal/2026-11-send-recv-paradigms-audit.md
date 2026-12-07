@@ -3144,6 +3144,32 @@ Reading the tables:
   (trace: late refused, leader fresh). Pinned with a full buffer, receive
   rate falls 16% (6.12) and 32% (7.1).
 
+One send slot, as-is driver: `udp_send_slots(1)` (`UDP_SEND_ORDER_SLOTS=1`
+in the test) leaves one send in the kernel at a time, so the next is pushed
+only after the previous completed. Rounds of as-is, one slot, as-is again,
+6 rounds, experiments 01a2527f-fe96-71a8-7346-1902e004c99d (6.12) and
+01a2527f-ff2e-7139-a891-1f19fa770eef (7.1):
+
+| Kernel | Case | as-is send ms | as-is again send ms | one slot send ms | one slot inversions | as-is krate/s | one slot krate/s |
+|---|---|---|---|---|---|---|---|
+| 6.12 | no qdisc | 546.9 | 541.1 | 760.3 | 0 | 365.7 | 263.0 |
+| 6.12 | no qdisc, pinned | 784.2 | 785.7 | 1196.7 | 0 | 115.2 | 111.3 |
+| 6.12 | tbf | 992.7 | 992.7 | 993.8 | 3 in 1.2 M | 201.3 | 201.2 |
+| 6.12 | tbf, pinned | 1086.2 | 1086.6 | 1387.5 | 0 | 133.7 | 109.6 |
+| 7.1 | no qdisc | 668.0 | 673.0 | 765.8 | 0 | 299.4 | 261.2 |
+| 7.1 | no qdisc, pinned | 563.2 | 562.8 | 1453.0 | 0 | 355.1 | 137.7 |
+| 7.1 | tbf | 993.0 | 993.0 | 996.8 | 6 in 1.2 M | 201.3 | 200.6 |
+| 7.1 | tbf, pinned | 992.4 | 992.9 | 1551.3 | 0 | 201.3 | 129.0 |
+
+One slot kept order (the std sender showed 1 and 4 inversions in the same
+tbf runs) at the same cost as link chains, within 3% on every row: 760.3
+against 755.7 ms, 1196.7 against 1162.8, 1453.0 against 1444.3, 1551.3
+against 1546.4, and 129.0 against 129.2 krate/s. In this one-sender test
+the link-chain prototype gains nothing over a setting that already exists.
+The as-is inversion shares in these runs (3.2%/2.2% on 6.12, 4.6%/5.8% on
+7.1, unpinned) are lower than in 01a2526d, which again puts the unpinned
+run-to-run spread at several points.
+
 ### #1063's resend
 
 `handle_send_msg_udp` sends a datagram again, once, when its send to the
@@ -3165,19 +3191,25 @@ on 7.1 pinned made it worse.
 
 Reasons. UDP promises no order, and the reordering appears only while the
 socket's send buffer is full, that is, while the application sends faster
-than the path drains. The one option that keeps order, link chains,
-costs 13% to 153% of sender throughput when the buffer never fills, which
-is the common case, so it cannot be the default. Adaptive removes that cost
-but still reorders about 1% of datagrams with displacement in the hundreds,
-so it cannot be documented as ordered, and it still costs 16 to 32% under a
-full buffer pinned. An application that needs order and accepts the cost
-already has two ways to get it without driver changes: one send slot
-(`udp_send_slots(1)`), measured below, or pacing below the path's rate so
-the buffer does not fill.
+than the path drains. The option that keeps order, link chains, costs 13%
+to 153% of sender time when the buffer never fills, which is the common
+case, so it cannot be the default; and in this test it cost the same as
+`udp_send_slots(1)`, which keeps order with no driver change. Adaptive
+removes the cost when the buffer never fills but still reorders about 1% of
+datagrams with displacement in the hundreds, so it cannot be documented as
+ordered, and it still costs 16 to 32% under a full buffer pinned.
 
-If the owner wants an ordering guarantee anyway, the evidence supports
-link chains (mode 2) as a per-socket opt-in config knob, off by default,
-with the chain-splitting case above handled.
+Proposed, for the owner to accept or reject (not done here): add to the
+`send_to` rustdoc's "Ordering" section that `udp_send_slots(1)` keeps a
+socket's sends in order on io_uring, with the measured cost, and that
+pacing below the path's rate avoids the full buffer that causes the
+reordering.
+
+If the owner wants ordering in the driver anyway, link chains (mode 2) are
+the option that delivered it, as a per-socket opt-in, off by default, with
+the chain-splitting case above handled. Before choosing it over one slot,
+measure a workload where several tasks send on one socket, where one slot
+would make them queue for `send_ready` and a chain would not.
 
 Not measured: a real NIC (all runs used loopback with tbf), more than one
 socket per worker, GSO sends, and connected sockets (the `Send` fast path;
