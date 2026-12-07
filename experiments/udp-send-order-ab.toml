@@ -1,28 +1,32 @@
 # RINGLINE-48: io_uring UDP send order, as-is against the ordered-send
-# prototype (RINGLINE_UDP_ORDERED=1: MSG_DONTWAIT sends, a per-socket queue
-# in ringline behind the first -EAGAIN, one head send waiting in the kernel).
+# prototype: RINGLINE_UDP_ORDERED=1 ("ordered": MSG_DONTWAIT sends, a
+# per-socket queue in ringline behind the first -EAGAIN, one head send
+# waiting in the kernel) and =2 ("linked": the same, with the waiting sends
+# pushed as one IOSQE_IO_LINK chain and one chain in flight per socket).
 # Runs tests/udp_send_order.rs (release build) through
 # experiments/trace/udp-send-order-ab.sh: {rounds} interleaved rounds of
-# as-is, ordered, as-is again (the A-vs-A floor), in four cases: no qdisc
+# as-is, ordered, as-is again (the A-vs-A floor), linked, in four cases: no qdisc
 # and tbf on lo, each unpinned and under taskset -c 0; the tbf cases add a
-# blocking std sender per round. Then one bpftrace run per variant (tbf,
-# pinned and unpinned) of experiments/trace/udp-send-order.bt, which counts
-# sent-order inversions in the kernel and whether the overtaken request had
-# waited on io_uring's internal poll.
+# blocking std sender per round. Then one bpftrace run per variant (tbf at
+# {trace_rate}, pinned and unpinned) of experiments/trace/udp-send-order.bt,
+# which counts sent-order inversions at udp_sendmsg and whether the
+# overtaken datagram had an -EAGAIN attempt first.
 #
 # Before running, also lints the io_uring build and runs the lib's UDP unit
 # tests, which include the prototype's.
 #
 # Predictions (written before the first run):
-#  - trace, as-is pinned: io_uring_poll_arm fires for sendmsg requests, and
-#    nearly every sent-order inversion has an armed request as the late one.
-#    Inversions with a fresh (never armed) late request would refute the
-#    mechanism (poll-armed retry overtaken by inline issues).
-#  - trace, ordered: poll arms only for heads (about one per -EAGAIN burst),
-#    sent-order inversions near zero; a residue is possible where a send got
-#    -EAGAIN and the next one found room freed in between.
-#  - receiver, pinned tbf: ordered inversions at the std sender's level
-#    (single digits per million); as-is about 3-12% as in RINGLINE-18.
+#  (first run, 01a2525a-c2ec: the queue alone, "ordered", roughly halved
+#  the pinned inversions and capped displacement near the 256 send slots,
+#  so a second reorder remains; "linked" was added for this run.)
+#  - trace, as-is: io_uring_poll_arm fires for sendmsg, and nearly every
+#    sent-order inversion has a late datagram that got -EAGAIN first.
+#    Inversions with a fresh late datagram would refute the mechanism.
+#  - trace, ordered: sent-order inversions remain, with late datagrams that
+#    got -EAGAIN while a later datagram of the same batch found room.
+#  - trace and receiver, linked: no sent-order inversions; receiver
+#    inversions at the std sender's level. Any would refute the claim that
+#    links plus one chain per socket keep order.
 #  - throughput: no-qdisc cases within the A-vs-A floor (no -EAGAIN, the
 #    prototype adds a branch); tbf cases bounded by the 2 Gbit/s rate on both.
 #
@@ -39,6 +43,7 @@ repo = "https://github.com/ringline-rs/ringline"
 patch_artifact = "set-me"
 rounds = "6"
 rate = "2gbit"
+trace_rate = "500mbit"
 count = "200000"
 
 [[jobs]]
@@ -110,8 +115,8 @@ echo 1 > /home/anvil/status
   BIN=$(cargo test --locked --release -q -p ringline --test udp_send_order --no-run --message-format=json | grep -o '"executable":"[^"]*"' | tail -1 | cut -d'"' -f4)
   echo "BIN=$BIN"
   [ -x "$BIN" ] || { echo "NO TEST BINARY"; exit 1; }
-  ROUNDS={rounds} COUNT={count} RATE={rate} BIN="$BIN" bash experiments/trace/udp-send-order-ab.sh
-  n=$(grep -c "^pin run=.* variant=ordered udp-send-order:" /home/anvil/order.out)
+  ROUNDS={rounds} COUNT={count} RATE={rate} TRACE_RATE={trace_rate} BIN="$BIN" bash experiments/trace/udp-send-order-ab.sh
+  n=$(grep -c "^pin run=.* variant=linked .*udp-send-order:" /home/anvil/order.out)
   [ "$n" -eq {rounds} ] && echo 0 > /home/anvil/status
 } 2>&1 | tee /home/anvil/run.log
 exit "$(cat /home/anvil/status)"

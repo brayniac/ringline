@@ -27,6 +27,9 @@ pub(crate) enum Link {
     None,
     /// `IOSQE_IO_HARDLINK`: the next op runs whatever this one's result.
     Hard,
+    /// `IOSQE_IO_LINK`: the next op runs only if this one succeeds; a
+    /// failure completes the rest of the chain with `-ECANCELED`.
+    Soft,
 }
 
 /// One operation and its arguments. Pointers must stay valid until the

@@ -821,14 +821,16 @@ impl Ring {
     /// Submit a sendmsg (copying) for a UDP socket with destination address.
     /// `msg_flags` is 0, or `MSG_DONTWAIT` for an ordered send that must
     /// complete with `-EAGAIN` rather than wait in the kernel for room.
+    /// `link` sets `IOSQE_IO_LINK` (RINGLINE-48 prototype).
     pub fn submit_sendmsg(
         &mut self,
         fd_index: u32,
         msghdr: *const libc::msghdr,
         user_data: UserData,
         msg_flags: i32,
+        link: bool,
     ) -> io::Result<()> {
-        let entry = Sqe::new(
+        let mut entry = Sqe::new(
             Op::SendMsg {
                 fd: sqe::Fd::Fixed(fd_index),
                 msg: msghdr,
@@ -836,6 +838,9 @@ impl Ring {
             },
             user_data.raw(),
         );
+        if link {
+            entry = entry.link(Link::Soft);
+        }
         unsafe {
             self.push_sqe(&entry)?;
         }
@@ -876,8 +881,9 @@ impl Ring {
         len: u32,
         user_data: UserData,
         msg_flags: i32,
+        link: bool,
     ) -> io::Result<()> {
-        let entry = Sqe::new(
+        let mut entry = Sqe::new(
             Op::Send {
                 fd: sqe::Fd::Fixed(fd_index),
                 buf: ptr,
@@ -886,6 +892,9 @@ impl Ring {
             },
             user_data.raw(),
         );
+        if link {
+            entry = entry.link(Link::Soft);
+        }
         unsafe {
             self.push_sqe(&entry)?;
         }

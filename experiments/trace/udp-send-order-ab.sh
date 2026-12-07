@@ -6,15 +6,17 @@
 #
 # Env: ROUNDS, COUNT, RATE, OUT (results file), TRACE_OUT, BIN (test binary).
 set -u -o pipefail
-: "${ROUNDS:=6}" "${COUNT:=200000}" "${RATE:=2gbit}"
+: "${ROUNDS:=6}" "${COUNT:=200000}" "${RATE:=2gbit}" "${TRACE_RATE:=500mbit}"
 : "${OUT:=/home/anvil/order.out}" "${TRACE_OUT:=/home/anvil/trace.out}"
 : "${BIN:?test binary}"
 
-# one LABEL VARIANT PREFIX: one run; VARIANT is asis, asis2, ordered or std.
+# one LABEL VARIANT PREFIX: one run; VARIANT is asis, asis2, ordered
+# (queue), linked (queue and link chains) or std.
 one() {
 	local label=$1 variant=$2 prefix=$3 envs="UDP_SEND_ORDER_COUNT=$COUNT"
 	case $variant in
 	ordered) envs="$envs RINGLINE_UDP_ORDERED=1" ;;
+	linked) envs="$envs RINGLINE_UDP_ORDERED=2" ;;
 	std) envs="$envs UDP_SEND_ORDER_STD=1" ;;
 	esac
 	env $envs $prefix "$BIN" --ignored --nocapture udp_send_order_with_a_full_send_buffer 2>&1 |
@@ -27,6 +29,7 @@ round() {
 	one "$label run=$i" asis "$prefix"
 	one "$label run=$i" ordered "$prefix"
 	one "$label run=$i" asis2 "$prefix"
+	one "$label run=$i" linked "$prefix"
 	if [ "$with_std" = 1 ]; then one "$label run=$i" std "$prefix"; fi
 }
 
@@ -45,26 +48,30 @@ trace() {
 : >"$OUT"
 : >"$TRACE_OUT"
 sudo tc qdisc del dev lo root 2>/dev/null
-tc qdisc show dev lo
+sudo tc qdisc show dev lo
 for i in $(seq "$ROUNDS"); do
 	round noq "" 0 "$i"
 	round pin-noq "taskset -c 0" 0 "$i"
 done
 sudo tc qdisc add dev lo root tbf rate "$RATE" burst 64kb limit 8mb || { echo "TC FAILED"; exit 1; }
-tc qdisc show dev lo
+sudo tc qdisc show dev lo
 for i in $(seq "$ROUNDS"); do
 	round tbf "" 1 "$i"
 	round pin "taskset -c 0" 1 "$i"
 done
+# The probes slow the sender below RATE, so the traced runs use a lower
+# rate to keep the send buffer full.
 if command -v bpftrace >/dev/null; then
-	trace pin asis "taskset -c 0"
-	trace pin ordered "taskset -c 0"
-	trace tbf asis ""
-	trace tbf ordered ""
+	sudo tc qdisc change dev lo root tbf rate "$TRACE_RATE" burst 64kb limit 8mb || echo "TC CHANGE FAILED"
+	sudo tc qdisc show dev lo
+	for v in asis ordered linked; do
+		trace pin "$v" "taskset -c 0"
+		trace tbf "$v" ""
+	done
 else
 	echo "NO BPFTRACE"
 fi
-tc -s qdisc show dev lo
+sudo tc -s qdisc show dev lo
 sudo tc qdisc del dev lo root
 
 # Totals per case and variant. rate = received datagrams per second of the

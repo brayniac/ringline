@@ -231,13 +231,13 @@ fn report(
     max_displacement: u64,
     elapsed: Duration,
 ) {
-    // `RINGLINE_UDP_ORDERED=1` selects the RINGLINE-48 ordered-send
-    // prototype in the io_uring driver.
-    let ordered = std::env::var_os("RINGLINE_UDP_ORDERED").is_some_and(|v| v == "1");
+    // `RINGLINE_UDP_ORDERED` selects the RINGLINE-48 ordered-send prototype
+    // in the io_uring driver: 1 a queue, 2 a queue and link chains.
+    let ordered = std::env::var("RINGLINE_UDP_ORDERED").unwrap_or_else(|_| "0".into());
     println!(
         "udp-send-order: sender={sender} ordered={} sent={count} received={received} inversions={inversions} \
          max_displacement={max_displacement} waits={} send_errors={} elapsed_ms={} send_us={} last_arrival_us={}",
-        ordered as u8,
+        ordered,
         WAITS.load(Ordering::Relaxed),
         ERRORS.load(Ordering::Relaxed),
         elapsed.as_millis(),

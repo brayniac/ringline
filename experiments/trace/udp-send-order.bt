@@ -1,90 +1,98 @@
-// RINGLINE-48: which io_uring UDP sendmsg requests are overtaken in the
-// kernel, and whether they had waited on io_uring's internal poll.
+// RINGLINE-48: the order in which a UDP socket's datagrams leave the send
+// path, and which of them had been refused for room first.
 //
-// Each IORING_OP_SENDMSG (opcode 9) request gets a number when it is
-// submitted (io_uring_submit_req). io_uring_poll_arm counts the times it
-// was parked on the socket's wait queue after an -EAGAIN. A return from
-// io_sendmsg other than -EAGAIN (-11) is the request leaving the send path:
-// the datagram has been handed to the IP layer (or the send failed). If
-// its number is below the highest number already sent, it was overtaken:
-// the "sent-order inversions", made before the qdisc and the receiver.
-// Each inversion is classified by whether the overtaken request ("late")
-// and the request that set the highest number ("leader") had been armed.
+// tests/udp_send_order.rs writes each datagram's sequence number in its
+// first 8 bytes and sends 1,200-byte datagrams. udp_sendmsg is entered once
+// per attempt; it returns the length when the datagram was handed to the IP
+// layer and -EAGAIN (-11) when the socket's send buffer had no room. A
+// datagram sent with a number below the highest already sent was overtaken:
+// a "sent-order inversion", made before the qdisc and the receiver. Each is
+// classified by whether the overtaken datagram ("late") and the one that set
+// the highest number ("leader") had an -EAGAIN attempt before.
+//
+// io_uring_poll_arm counts the times io_uring parked a sendmsg (opcode 9)
+// on the socket's wait queue after an -EAGAIN (as-is sends, no
+// MSG_DONTWAIT). Trace one run per bpftrace session: numbers restart at 0.
 //
 // Usage: bpftrace experiments/trace/udp-send-order.bt  (SIGINT prints maps)
 
 BEGIN
 {
 	printf("attached\n");
-	@next = (uint64)1;
-	@maxsent = (uint64)0;
-	@maxarmed = (uint64)0;
-}
-
-tracepoint:io_uring:io_uring_submit_req
-/args.opcode == 9/
-{
-	@sub[(uint64)args.req] = @next;
-	@next = @next + 1;
-	@armed[(uint64)args.req] = (uint64)0;
+	@maxseq = (uint64)0;
+	@maxeag = (uint64)0;
+	@have = (uint64)0;
 }
 
 tracepoint:io_uring:io_uring_poll_arm
 /args.opcode == 9/
 {
 	@poll_arms = count();
-	@armed[(uint64)args.req] = @armed[(uint64)args.req] + 1;
 }
 
-kprobe:io_sendmsg
+kprobe:udp_sendmsg
+/arg2 == 1200/
 {
-	@cur[tid] = arg0;
-}
-
-kretprobe:io_sendmsg
-/@cur[tid] != 0/
-{
-	$r = @cur[tid];
-	delete(@cur[tid]);
-	if ((int64)retval == -11) {
-		@eagain_returns = count();
+	$msg = (struct msghdr *)arg1;
+	$t = $msg->msg_iter.iter_type;
+	$p = (uint64)0;
+	if ($t == 0) {
+		// ITER_UBUF
+		$p = (uint64)$msg->msg_iter.ubuf;
 	} else {
-		$s = @sub[$r];
-		if ($s > 0) {
-			$a = @armed[$r];
-			@sent = count();
-			@arms_per_sent = lhist($a, 0, 16, 1);
-			if ($s < @maxsent) {
-				@displacement = hist(@maxsent - $s);
-				if ($a > 0) {
-					if (@maxarmed > 0) {
-						@inv_late_armed_leader_armed = count();
-					} else {
-						@inv_late_armed_leader_fresh = count();
-					}
+		if ($t == 1) {
+			// ITER_IOVEC
+			$p = (uint64)$msg->msg_iter.__iov->iov_base;
+		}
+	}
+	if ($p != 0) {
+		@seq[tid] = *uptr((uint64 *)$p) + 1;
+	} else {
+		@unknown_iter[$t] = count();
+	}
+}
+
+kretprobe:udp_sendmsg
+/@seq[tid] != 0/
+{
+	$s = @seq[tid] - 1;
+	delete(@seq[tid]);
+	if ((int64)retval == -11) {
+		@eagain = count();
+		@eag[$s] = @eag[$s] + 1;
+	} else {
+		@sent = count();
+		$e = @eag[$s];
+		@eagains_before_sent = lhist($e, 0, 16, 1);
+		if (@have && $s < @maxseq) {
+			@displacement = hist(@maxseq - $s);
+			if ($e > 0) {
+				if (@maxeag > 0) {
+					@inv_late_eagain_leader_eagain = count();
 				} else {
-					if (@maxarmed > 0) {
-						@inv_late_fresh_leader_armed = count();
-					} else {
-						@inv_late_fresh_leader_fresh = count();
-					}
+					@inv_late_eagain_leader_fresh = count();
 				}
 			} else {
-				@maxsent = $s;
-				@maxarmed = $a;
+				if (@maxeag > 0) {
+					@inv_late_fresh_leader_eagain = count();
+				} else {
+					@inv_late_fresh_leader_fresh = count();
+				}
 			}
-			delete(@sub[$r]);
-			delete(@armed[$r]);
+		} else {
+			@maxseq = $s;
+			@maxeag = $e;
+			@have = (uint64)1;
 		}
+		delete(@eag[$s]);
 	}
 }
 
 END
 {
-	clear(@sub);
-	clear(@armed);
-	clear(@cur);
-	clear(@next);
-	clear(@maxsent);
-	clear(@maxarmed);
+	clear(@seq);
+	clear(@eag);
+	clear(@maxseq);
+	clear(@maxeag);
+	clear(@have);
 }

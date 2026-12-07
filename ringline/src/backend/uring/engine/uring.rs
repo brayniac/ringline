@@ -1233,6 +1233,7 @@ impl Sqe {
         match self.link {
             Link::None => e,
             Link::Hard => e.flags(Flags::IO_HARDLINK),
+            Link::Soft => e.flags(Flags::IO_LINK),
         }
     }
 

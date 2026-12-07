@@ -50,9 +50,13 @@ pub(crate) struct UdpSendSlot {
     /// without `MSG_DONTWAIT` as the head of an ordered socket's queue, so
     /// it waits in the kernel for room.
     pub head: bool,
+    /// Prototype (RINGLINE-48): the order `udp_send_to` filled this slot
+    /// in, per socket, so a send coming back to `UdpSendOrder::waiting`
+    /// goes back in its place whatever order the completions arrive in.
+    pub seq: u64,
 }
 
-/// Prototype (RINGLINE-48), active when `Driver::udp_ordered` is set: keeps a
+/// Prototype (RINGLINE-48), active when `Driver::udp_ordered` is not 0: keeps a
 /// socket's sends in the order `send_to` made them while the send buffer is
 /// full. Sends go out with `MSG_DONTWAIT`, so a send that finds no room
 /// completes with `-EAGAIN` instead of waiting in the kernel, where io_uring
@@ -61,6 +65,14 @@ pub(crate) struct UdpSendSlot {
 /// and once every earlier send has completed, the oldest waiting send is
 /// pushed alone without `MSG_DONTWAIT` (the head), which waits in the
 /// kernel for room. When it completes, the rest are pushed in order.
+///
+/// That alone leaves a window: after one send of a batch gets `-EAGAIN`, a
+/// later send of the same batch can find room freed in between and go
+/// first. Mode 2 (`RINGLINE_UDP_ORDERED=2`) closes it: the waiting sends go
+/// out as one `IOSQE_IO_LINK` chain, so a send's `-EAGAIN` completes the
+/// rest of the chain with `-ECANCELED`, and those come back to `waiting`
+/// too. A socket then has at most one chain (or its head) in the kernel,
+/// and `send_to` holds every send made while one is.
 #[derive(Default)]
 pub(crate) struct UdpSendOrder {
     /// Sends pushed with `MSG_DONTWAIT` whose completions have not arrived.
@@ -76,10 +88,8 @@ pub(crate) struct UdpSendOrder {
     pub waiting: std::collections::VecDeque<UserData>,
     /// Whether the socket is on `Driver::udp_order_retries`.
     pub retry_queued: bool,
-    /// How many entries at the front of `waiting` completed with `-EAGAIN`
-    /// since the socket last pushed a head: a later such completion goes
-    /// behind them and ahead of the sends `send_to` held.
-    pub requeued: usize,
+    /// The `UdpSendSlot::seq` of the next send.
+    pub next_seq: u64,
 }
 
 /// Size of the per-slot control-message buffer used for
@@ -1012,9 +1022,10 @@ pub(crate) struct Driver {
     /// `retry_udp_resends` pushes them again after each wait, under the same
     /// backoff.
     pub(crate) udp_resend_retries: Vec<UserData>,
-    /// Prototype (RINGLINE-48): keep UDP send order (`UdpSendOrder`). Set
-    /// from `RINGLINE_UDP_ORDERED=1` at driver construction.
-    pub(crate) udp_ordered: bool,
+    /// Prototype (RINGLINE-48): keep UDP send order (`UdpSendOrder`): 0 off,
+    /// 1 queue, 2 queue and link chains. Set from `RINGLINE_UDP_ORDERED` at
+    /// driver construction.
+    pub(crate) udp_ordered: u8,
     /// Prototype (RINGLINE-48): ordered sockets whose push the ring refused;
     /// `retry_udp_order` advances them after each wait.
     pub(crate) udp_order_retries: Vec<u32>,
@@ -1407,7 +1418,11 @@ impl Driver {
             deferred_recv_arms: Vec::new(),
             recv_arm_retries: Vec::new(),
             udp_resend_retries: Vec::new(),
-            udp_ordered: std::env::var_os("RINGLINE_UDP_ORDERED").is_some_and(|v| v == "1"),
+            udp_ordered: match std::env::var("RINGLINE_UDP_ORDERED").as_deref() {
+                Ok("1") => 1,
+                Ok("2") => 2,
+                _ => 0,
+            },
             udp_order_retries: Vec::new(),
             push_retry: PushRetryBackoff::default(),
             udp_batch_recv_at: std::time::Instant::now(),
@@ -3015,6 +3030,7 @@ impl Driver {
                 to_connected_peer: false,
                 fast_buf: (0, 0),
                 head: false,
+                seq: 0,
             });
         }
         let send_slots_box = slots.into_boxed_slice();
@@ -3131,9 +3147,12 @@ impl Driver {
         let to_connected_peer = self.udp_sockets[idx]
             .connected_peer
             .is_some_and(|p| p == peer);
+        let seq = self.udp_sockets[idx].order.next_seq;
+        self.udp_sockets[idx].order.next_seq += 1;
         let slot = &mut self.udp_sockets[idx].send_slots[slot_idx as usize];
         slot.resent = false;
         slot.to_connected_peer = to_connected_peer;
+        slot.seq = seq;
 
         // Fast path: if the socket is connect(2)ed to this peer and there is
         // no GSO segmenting, skip msghdr setup and submit the lighter `Send`
@@ -3198,12 +3217,23 @@ impl Driver {
         pool_slot: u16,
         slot_idx: u16,
     ) -> Result<(), crate::error::UdpSendError> {
-        if self.udp_ordered && self.udp_sockets[idx].order.blocked {
+        let order = &self.udp_sockets[idx].order;
+        let hold = match self.udp_ordered {
+            0 => false,
+            1 => order.blocked,
+            _ => {
+                order.blocked
+                    || order.in_flight > 0
+                    || order.head_in_kernel
+                    || !order.waiting.is_empty()
+            }
+        };
+        if hold {
             self.udp_sockets[idx].order.waiting.push_back(ud);
             return Ok(());
         }
-        let dontwait = self.udp_ordered;
-        if self.push_udp_send(ud, dontwait) {
+        let dontwait = self.udp_ordered != 0;
+        if self.push_udp_send(ud, dontwait, false) {
             if dontwait {
                 self.udp_sockets[idx].order.in_flight += 1;
             }
@@ -3217,8 +3247,9 @@ impl Driver {
 
     /// Push the send `ud` (a `SendUdp` or `SendMsgUdp` user_data) from its
     /// send slot, which holds the datagram and its copy-pool slot, with
-    /// `MSG_DONTWAIT` when `dontwait`. Returns whether the ring took it.
-    pub(crate) fn push_udp_send(&mut self, ud: UserData, dontwait: bool) -> bool {
+    /// `MSG_DONTWAIT` when `dontwait`, and `IOSQE_IO_LINK` when `link`.
+    /// Returns whether the ring took it.
+    pub(crate) fn push_udp_send(&mut self, ud: UserData, dontwait: bool, link: bool) -> bool {
         let udp_index = ud.conn_index();
         let (slot_idx, _) = decode_udp_send_payload(ud.payload());
         let Some(sock) = self.udp_sockets.get_mut(udp_index as usize) else {
@@ -3233,12 +3264,12 @@ impl Driver {
         if ud.tag() == Some(OpTag::SendUdp) {
             let (ptr, len) = slot.fast_buf;
             self.ring
-                .submit_send_udp(fd_index, ptr as *const u8, len, ud, flags)
+                .submit_send_udp(fd_index, ptr as *const u8, len, ud, flags, link)
                 .is_ok()
         } else {
             let msghdr = &*slot.send_msghdr as *const libc::msghdr;
             self.ring
-                .submit_sendmsg(fd_index, msghdr, ud, flags)
+                .submit_sendmsg(fd_index, msghdr, ud, flags, link)
                 .is_ok()
         }
     }
@@ -3262,22 +3293,22 @@ impl Driver {
                 self.udp_sockets[idx].order.blocked = false;
                 return;
             };
-            if self.push_udp_send(ud, false) {
+            if self.push_udp_send(ud, false, false) {
                 let order = &mut self.udp_sockets[idx].order;
                 order.waiting.pop_front();
                 order.head_in_kernel = true;
-                order.requeued = 0;
             } else {
                 self.queue_udp_order_retry(udp_index);
             }
             return;
         }
+        let link = self.udp_ordered == 2;
         while let Some(&ud) = self.udp_sockets[idx].order.waiting.front() {
-            if self.push_udp_send(ud, true) {
+            let more = self.udp_sockets[idx].order.waiting.len() > 1;
+            if self.push_udp_send(ud, true, link && more) {
                 let order = &mut self.udp_sockets[idx].order;
                 order.waiting.pop_front();
                 order.in_flight += 1;
-                order.requeued = 0;
             } else {
                 // Hold later sends behind it until the retry.
                 self.udp_sockets[idx].order.blocked = true;
