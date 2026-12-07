@@ -1,0 +1,117 @@
+# RINGLINE-48: io_uring UDP send order, as-is against the ordered-send
+# prototype (RINGLINE_UDP_ORDERED=1: MSG_DONTWAIT sends, a per-socket queue
+# in ringline behind the first -EAGAIN, one head send waiting in the kernel).
+# Runs tests/udp_send_order.rs (release build) through
+# experiments/trace/udp-send-order-ab.sh: {rounds} interleaved rounds of
+# as-is, ordered, as-is again (the A-vs-A floor), in four cases: no qdisc
+# and tbf on lo, each unpinned and under taskset -c 0; the tbf cases add a
+# blocking std sender per round. Then one bpftrace run per variant (tbf,
+# pinned and unpinned) of experiments/trace/udp-send-order.bt, which counts
+# sent-order inversions in the kernel and whether the overtaken request had
+# waited on io_uring's internal poll.
+#
+# Before running, also lints the io_uring build and runs the lib's UDP unit
+# tests, which include the prototype's.
+#
+# Predictions (written before the first run):
+#  - trace, as-is pinned: io_uring_poll_arm fires for sendmsg requests, and
+#    nearly every sent-order inversion has an armed request as the late one.
+#    Inversions with a fresh (never armed) late request would refute the
+#    mechanism (poll-armed retry overtaken by inline issues).
+#  - trace, ordered: poll arms only for heads (about one per -EAGAIN burst),
+#    sent-order inversions near zero; a residue is possible where a send got
+#    -EAGAIN and the next one found room freed in between.
+#  - receiver, pinned tbf: ordered inversions at the std sender's level
+#    (single digits per million); as-is about 3-12% as in RINGLINE-18.
+#  - throughput: no-qdisc cases within the A-vs-A floor (no -EAGAIN, the
+#    prototype adds a branch); tbf cases bounded by the 2 Gbit/s rate on both.
+#
+#   git diff <base>..HEAD > change.patch
+#   systemslab submit experiments/udp-send-order-ab.toml --context "$CTX" \
+#     -p ref=<base> -p patch_artifact=<artifact id> -p image=...
+
+name = "udp send order A/B on {image}"
+
+[params]
+image = "debian-13-6.12"
+ref = "880a074f"
+repo = "https://github.com/ringline-rs/ringline"
+patch_artifact = "set-me"
+rounds = "6"
+rate = "2gbit"
+count = "200000"
+
+[[jobs]]
+name = "vm"
+tags = ["validation"]
+
+[[jobs.steps]]
+uses = "anvil-vm"
+
+[jobs.steps.with]
+shape = "z4.c"
+image = "{image}"
+slots = 1
+memory_gib = 16
+ports = 0
+gpu = false
+boot_timeout = 600
+payload_timeout = 5400
+upload = false
+inputs = [{ artifact = "{patch_artifact}", name = "change.patch", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/run.log", "/home/anvil/order.out", "/home/anvil/trace.out"]
+payload = '''
+set -o pipefail
+echo 1 > /home/anvil/status
+{
+  cat /etc/anvil-instance.json 2>/dev/null; echo
+  echo "== guest =="; uname -r; nproc; grep PRETTY /etc/os-release
+  if ! command -v cc >/dev/null || ! command -v git >/dev/null; then
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git curl >/dev/null
+  fi
+  if ! command -v cargo >/dev/null; then
+    curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal -c clippy
+    . "$HOME/.cargo/env"
+  fi
+  rustup component add clippy >/dev/null 2>&1
+  rustc -V
+  sysctl kernel.io_uring_disabled 2>/dev/null
+  sudo prlimit --pid $BASHPID --memlock=unlimited:unlimited --nofile=65536:65536 || exit 1
+  ulimit -n; ulimit -l
+  git clone -q {repo} "$HOME/src" || { echo "CLONE FAILED"; exit 1; }
+  cd "$HOME/src" && git checkout -q {ref} || { echo "CHECKOUT FAILED"; exit 1; }
+  git log --oneline -1
+  sha256sum /home/anvil/change.patch
+  if [ -s /home/anvil/change.patch ]; then
+    git apply /home/anvil/change.patch || { echo "PATCH FAILED"; exit 1; }
+  fi
+  git status --short
+  cargo build --locked -q -p ringline-bench --bin bench-server || { echo "BUILD FAILED"; exit 1; }
+  backend=$(./target/debug/bench-server --print-backend)
+  echo "backend=$backend"
+  [ "$backend" = "io_uring" ] || { echo "BACKEND MISMATCH"; exit 1; }
+  cargo clippy --locked -q -p ringline --all-targets -- -D warnings || { echo "CLIPPY FAILED"; exit 1; }
+  echo "clippy ok"
+  # pipefail is set, so the pipeline fails with cargo.
+  cargo test --locked -q -p ringline --lib udp 2>&1 | tail -20 || { echo "UNIT TESTS FAILED"; exit 1; }
+  echo "unit tests ok"
+
+  if ! command -v tc >/dev/null; then
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq iproute2 >/dev/null
+  fi
+  if ! command -v bpftrace >/dev/null; then
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq bpftrace >/dev/null 2>&1 || echo "bpftrace install failed"
+  fi
+  bpftrace --version 2>&1
+  sudo modprobe sch_tbf 2>&1 || echo "modprobe sch_tbf failed (may be built in)"
+  cargo test --locked --release -q -p ringline --test udp_send_order --no-run 2>&1 | tail -3
+  BIN=$(ls -t target/release/deps/udp_send_order-* | grep -v '\.d$' | head -1)
+  echo "BIN=$BIN"
+  [ -x "$BIN" ] || { echo "NO TEST BINARY"; exit 1; }
+  ROUNDS={rounds} COUNT={count} RATE={rate} BIN="$BIN" bash experiments/trace/udp-send-order-ab.sh
+  n=$(grep -c "^pin run=.* variant=ordered udp-send-order:" /home/anvil/order.out)
+  [ "$n" -eq {rounds} ] && echo 0 > /home/anvil/status
+} 2>&1 | tee /home/anvil/run.log
+exit "$(cat /home/anvil/status)"
+'''

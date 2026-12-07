@@ -544,6 +544,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.drain_send_pollout_retries();
             self.retry_recv_arms();
             self.retry_udp_resends();
+            self.retry_udp_order();
             self.driver.ring.retry_disk_pushes();
             self.retry_connects(std::time::Instant::now());
             // Set the wait before the next retry of what the ring refused
@@ -1840,7 +1841,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
         let list = std::mem::take(&mut self.driver.udp_resend_retries);
         for ud in list {
-            if !self.driver.push_udp_send(ud) {
+            if !self.driver.push_udp_send(ud, false) {
                 self.driver.udp_resend_retries.push(ud);
             }
         }
@@ -4257,7 +4258,76 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
     }
 
+    /// Prototype (RINGLINE-48): account a send's completion on an ordered
+    /// UDP socket (`UdpSendOrder`). A send that completed with `-EAGAIN`, or
+    /// with an earlier datagram's `ECONNREFUSED` to be sent again, goes back
+    /// on `waiting` in its place and blocks the socket; returns true for
+    /// those, which keep their slots.
+    fn note_ordered_udp_completion(&mut self, ud: UserData, result: i32) -> bool {
+        let udp_index = ud.conn_index();
+        let (slot_idx, _) = crate::backend::uring::driver::decode_udp_send_payload(ud.payload());
+        let Some(sock) = self.driver.udp_sockets.get_mut(udp_index as usize) else {
+            return false;
+        };
+        let Some(slot) = sock.send_slots.get_mut(slot_idx as usize) else {
+            return false;
+        };
+        let was_head = slot.head;
+        if was_head {
+            sock.order.head_in_kernel = false;
+        } else {
+            sock.order.in_flight = sock.order.in_flight.saturating_sub(1);
+        }
+        let refused_resend =
+            result == -libc::ECONNREFUSED && slot.to_connected_peer && !slot.resent;
+        if result != -libc::EAGAIN && !refused_resend {
+            if was_head {
+                sock.order.blocked = false;
+            }
+            return false;
+        }
+        if refused_resend {
+            slot.resent = true;
+        }
+        let order = &mut sock.order;
+        if was_head {
+            order.waiting.push_front(ud);
+        } else {
+            order.waiting.insert(order.requeued, ud);
+            order.requeued += 1;
+        }
+        order.blocked = true;
+        self.driver.advance_udp_order(udp_index);
+        true
+    }
+
+    /// Prototype (RINGLINE-48): advance the ordered UDP sockets whose push
+    /// the ring refused (`Driver::udp_order_retries`).
+    fn retry_udp_order(&mut self) {
+        if self.driver.udp_order_retries.is_empty() {
+            return;
+        }
+        for udp_index in std::mem::take(&mut self.driver.udp_order_retries) {
+            if let Some(sock) = self.driver.udp_sockets.get_mut(udp_index as usize) {
+                sock.order.retry_queued = false;
+            }
+            self.driver.advance_udp_order(udp_index);
+        }
+    }
+
     fn handle_send_msg_udp(&mut self, ud: UserData, result: i32) {
+        if self.driver.udp_ordered {
+            if self.note_ordered_udp_completion(ud, result) {
+                return;
+            }
+            self.finish_udp_send(ud, result);
+            self.driver.advance_udp_order(ud.conn_index());
+            return;
+        }
+        self.finish_udp_send(ud, result);
+    }
+
+    fn finish_udp_send(&mut self, ud: UserData, result: i32) {
         let udp_index = ud.conn_index();
         let (slot_idx, pool_slot) =
             crate::backend::uring::driver::decode_udp_send_payload(ud.payload());
@@ -4281,7 +4351,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             && !slot.resent
         {
             slot.resent = true;
-            if !self.driver.push_udp_send(ud) {
+            if !self.driver.push_udp_send(ud, false) {
                 self.driver.udp_resend_retries.push(ud);
             }
             return;
@@ -13562,6 +13632,115 @@ mod tests {
         let el = make_test_loop_with_config(cfg);
         assert_eq!(el.driver.udp_sockets.len(), 1);
         el
+    }
+
+    /// Prototype (RINGLINE-48): the user_data and `msg_flags` of the last
+    /// UDP `sendmsg` pushed, or `None` if the last push was something else.
+    fn last_udp_sendmsg(el: &AsyncEventLoop<NoopHandler>) -> Option<(u64, u32)> {
+        match el.driver.ring.last_pushed.as_ref()? {
+            crate::backend::uring::sqe::Sqe {
+                op: crate::backend::uring::sqe::Op::SendMsg { flags, .. },
+                user_data,
+                ..
+            } => Some((*user_data, *flags)),
+            _ => None,
+        }
+    }
+
+    /// Prototype (RINGLINE-48): on an ordered socket, sends go out with
+    /// `MSG_DONTWAIT`; those that complete with `-EAGAIN` and the sends
+    /// made after them wait in ringline in `send_to` order; the oldest is
+    /// pushed alone without `MSG_DONTWAIT`, and when it completes the rest
+    /// are pushed in order.
+    #[test]
+    fn ordered_udp_sends_wait_in_order_after_eagain() {
+        let mut el = udp_loop();
+        el.driver.udp_ordered = true;
+        let peer: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let dontwait = libc::MSG_DONTWAIT as u32;
+        let mut sent = Vec::new();
+        for _ in 0..3 {
+            el.driver.udp_send_to(0, peer, b"datagram", None).unwrap();
+            let (ud, flags) = last_udp_sendmsg(&el).expect("a sendmsg");
+            assert_eq!(flags, dontwait);
+            sent.push(ud);
+        }
+        let (a, b, c) = (sent[0], sent[1], sent[2]);
+        assert_eq!(el.driver.udp_sockets[0].order.in_flight, 3);
+
+        el.driver.ring.last_pushed = None;
+        el.test_dispatch_cqe(a, -libc::EAGAIN, 0);
+        assert!(el.driver.udp_sockets[0].order.blocked);
+        assert!(el.driver.ring.last_pushed.is_none(), "b and c in flight");
+        el.test_dispatch_cqe(b, 8, 0);
+        assert!(el.driver.ring.last_pushed.is_none(), "c in flight");
+        el.test_dispatch_cqe(c, -libc::EAGAIN, 0);
+        assert_eq!(last_udp_sendmsg(&el), Some((a, 0)), "a is the head");
+        assert!(el.driver.udp_sockets[0].order.head_in_kernel);
+
+        el.driver.ring.last_pushed = None;
+        el.driver.udp_send_to(0, peer, b"datagram", None).unwrap();
+        assert!(el.driver.ring.last_pushed.is_none(), "d is held");
+        let waiting: Vec<u64> = el.driver.udp_sockets[0]
+            .order
+            .waiting
+            .iter()
+            .map(|u| u.raw())
+            .collect();
+        assert_eq!(waiting.len(), 2);
+        assert_eq!(waiting[0], c);
+        let d = waiting[1];
+
+        el.test_dispatch_cqe(a, 8, 0);
+        let order = &el.driver.udp_sockets[0].order;
+        assert!(!order.blocked && !order.head_in_kernel);
+        assert!(order.waiting.is_empty());
+        assert_eq!(order.in_flight, 2);
+        assert_eq!(last_udp_sendmsg(&el), Some((d, dontwait)));
+
+        el.test_dispatch_cqe(c, 8, 0);
+        el.test_dispatch_cqe(d, 8, 0);
+        assert_eq!(el.driver.udp_sockets[0].sends_in_flight(), 0);
+    }
+
+    /// Prototype (RINGLINE-48): exit releases the sends an ordered socket
+    /// holds, which have nothing in the kernel.
+    #[test]
+    fn shutdown_releases_held_ordered_udp_sends() {
+        let mut el = udp_loop();
+        el.driver.udp_ordered = true;
+        let free_slots = el.driver.udp_sockets[0].send_freelist.len();
+        let free_pool = el.driver.send_copy_pool.free_count();
+        let peer: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
+        el.driver.udp_send_to(0, peer, b"datagram", None).unwrap();
+        let (a, _) = last_udp_sendmsg(&el).unwrap();
+        el.driver.udp_sockets[0].order.blocked = true;
+        el.driver.udp_send_to(0, peer, b"datagram", None).unwrap();
+        assert_eq!(el.driver.udp_sockets[0].order.waiting.len(), 1);
+        // Complete a as the kernel would, so only the held send is left.
+        el.driver.ring.flush().unwrap();
+        let mut cqes = Vec::new();
+        for _ in 0..100 {
+            el.driver.ring.reap(&mut cqes);
+            if cqes.iter().any(|(u, _, _)| *u == a) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(cqes.iter().any(|(u, _, _)| *u == a), "no send CQE");
+        el.driver.udp_sockets[0].order.in_flight = 0;
+        el.driver.udp_sockets[0]
+            .send_freelist
+            .push(crate::backend::uring::driver::decode_udp_send_payload(UserData(a).payload()).0);
+        el.driver.send_copy_pool.release(
+            crate::backend::uring::driver::decode_udp_send_payload(UserData(a).payload()).1,
+        );
+
+        let start = std::time::Instant::now();
+        el.driver.run_shutdown();
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(el.driver.udp_sockets[0].send_freelist.len(), free_slots);
+        assert_eq!(el.driver.send_copy_pool.free_count(), free_pool);
     }
 
     /// A failed UDP send CQE returns the send's copy-pool slot and its socket

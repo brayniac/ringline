@@ -50,6 +50,10 @@ static COUNT: AtomicU64 = AtomicU64::new(0);
 static WAITS: AtomicU64 = AtomicU64::new(0);
 static ERRORS: AtomicU64 = AtomicU64::new(0);
 static DONE: AtomicBool = AtomicBool::new(false);
+/// Microseconds from the sender's first send to its last `send_to` call.
+static SEND_US: AtomicU64 = AtomicU64::new(0);
+/// Microseconds from the start of `receive` to the last datagram received.
+static LAST_ARRIVAL_US: AtomicU64 = AtomicU64::new(0);
 
 const PAYLOAD: usize = 1200;
 
@@ -73,6 +77,7 @@ impl AsyncEventHandler for Sender {
             let count = COUNT.load(Ordering::SeqCst);
             let mut buf = [0u8; PAYLOAD];
             let mut seq = 0u64;
+            let start = Instant::now();
             while seq < count {
                 buf[..8].copy_from_slice(&seq.to_le_bytes());
                 match udp.send_to(peer, &buf) {
@@ -89,6 +94,7 @@ impl AsyncEventHandler for Sender {
                     }
                 }
             }
+            SEND_US.store(start.elapsed().as_micros() as u64, Ordering::SeqCst);
             DONE.store(true, Ordering::SeqCst);
         }))
     }
@@ -134,12 +140,14 @@ fn udp_send_order_with_a_full_send_buffer() {
         std::thread::spawn(move || {
             let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
             let mut buf = [0u8; PAYLOAD];
+            let start = Instant::now();
             for seq in 0..count {
                 buf[..8].copy_from_slice(&seq.to_le_bytes());
                 while tx.send_to(&buf, peer).is_err() {
                     ERRORS.fetch_add(1, Ordering::Relaxed);
                 }
             }
+            SEND_US.store(start.elapsed().as_micros() as u64, Ordering::SeqCst);
             DONE.store(true, Ordering::SeqCst);
         });
         let (received, inversions, max_displacement, elapsed) = receive(&rx);
@@ -197,6 +205,7 @@ fn receive(rx: &UdpSocket) -> (u64, u64, u64, Duration) {
             Ok(n) if n >= 8 => {
                 let seq = u64::from_le_bytes(buf[..8].try_into().unwrap());
                 received += 1;
+                LAST_ARRIVAL_US.store(start.elapsed().as_micros() as u64, Ordering::Relaxed);
                 match highest {
                     Some(h) if seq < h => {
                         inversions += 1;
@@ -222,12 +231,18 @@ fn report(
     max_displacement: u64,
     elapsed: Duration,
 ) {
+    // `RINGLINE_UDP_ORDERED=1` selects the RINGLINE-48 ordered-send
+    // prototype in the io_uring driver.
+    let ordered = std::env::var_os("RINGLINE_UDP_ORDERED").is_some_and(|v| v == "1");
     println!(
-        "udp-send-order: sender={sender} sent={count} received={received} inversions={inversions} \
-         max_displacement={max_displacement} waits={} send_errors={} elapsed_ms={}",
+        "udp-send-order: sender={sender} ordered={} sent={count} received={received} inversions={inversions} \
+         max_displacement={max_displacement} waits={} send_errors={} elapsed_ms={} send_us={} last_arrival_us={}",
+        ordered as u8,
         WAITS.load(Ordering::Relaxed),
         ERRORS.load(Ordering::Relaxed),
-        elapsed.as_millis()
+        elapsed.as_millis(),
+        SEND_US.load(Ordering::SeqCst),
+        LAST_ARRIVAL_US.load(Ordering::Relaxed),
     );
     assert!(DONE.load(Ordering::SeqCst), "the sender did not finish");
 }

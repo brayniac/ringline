@@ -819,17 +819,20 @@ impl Ring {
     }
 
     /// Submit a sendmsg (copying) for a UDP socket with destination address.
+    /// `msg_flags` is 0, or `MSG_DONTWAIT` for an ordered send that must
+    /// complete with `-EAGAIN` rather than wait in the kernel for room.
     pub fn submit_sendmsg(
         &mut self,
         fd_index: u32,
         msghdr: *const libc::msghdr,
         user_data: UserData,
+        msg_flags: i32,
     ) -> io::Result<()> {
         let entry = Sqe::new(
             Op::SendMsg {
                 fd: sqe::Fd::Fixed(fd_index),
                 msg: msghdr,
-                flags: 0,
+                flags: msg_flags as u32,
             },
             user_data.raw(),
         );
@@ -864,20 +867,22 @@ impl Ring {
 
     /// Submit a single-shot Send for a connected UDP socket. The data lives
     /// in a `send_copy_pool` slot; the slot index is in the payload of
-    /// `user_data` so the CQE handler can release it.
+    /// `user_data` so the CQE handler can release it. `msg_flags` as for
+    /// [`submit_sendmsg`](Self::submit_sendmsg).
     pub fn submit_send_udp(
         &mut self,
         fd_index: u32,
         ptr: *const u8,
         len: u32,
         user_data: UserData,
+        msg_flags: i32,
     ) -> io::Result<()> {
         let entry = Sqe::new(
             Op::Send {
                 fd: sqe::Fd::Fixed(fd_index),
                 buf: ptr,
                 len,
-                flags: 0,
+                flags: msg_flags,
             },
             user_data.raw(),
         );

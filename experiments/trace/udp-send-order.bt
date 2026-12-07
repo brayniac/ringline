@@ -1,0 +1,90 @@
+// RINGLINE-48: which io_uring UDP sendmsg requests are overtaken in the
+// kernel, and whether they had waited on io_uring's internal poll.
+//
+// Each IORING_OP_SENDMSG (opcode 9) request gets a number when it is
+// submitted (io_uring_submit_req). io_uring_poll_arm counts the times it
+// was parked on the socket's wait queue after an -EAGAIN. A return from
+// io_sendmsg other than -EAGAIN (-11) is the request leaving the send path:
+// the datagram has been handed to the IP layer (or the send failed). If
+// its number is below the highest number already sent, it was overtaken:
+// the "sent-order inversions", made before the qdisc and the receiver.
+// Each inversion is classified by whether the overtaken request ("late")
+// and the request that set the highest number ("leader") had been armed.
+//
+// Usage: bpftrace experiments/trace/udp-send-order.bt  (SIGINT prints maps)
+
+BEGIN
+{
+	printf("attached\n");
+	@next = (uint64)1;
+	@maxsent = (uint64)0;
+	@maxarmed = (uint64)0;
+}
+
+tracepoint:io_uring:io_uring_submit_req
+/args.opcode == 9/
+{
+	@sub[(uint64)args.req] = @next;
+	@next = @next + 1;
+	@armed[(uint64)args.req] = (uint64)0;
+}
+
+tracepoint:io_uring:io_uring_poll_arm
+/args.opcode == 9/
+{
+	@poll_arms = count();
+	@armed[(uint64)args.req] = @armed[(uint64)args.req] + 1;
+}
+
+kprobe:io_sendmsg
+{
+	@cur[tid] = arg0;
+}
+
+kretprobe:io_sendmsg
+/@cur[tid] != 0/
+{
+	$r = @cur[tid];
+	delete(@cur[tid]);
+	if ((int64)retval == -11) {
+		@eagain_returns = count();
+	} else {
+		$s = @sub[$r];
+		if ($s > 0) {
+			$a = @armed[$r];
+			@sent = count();
+			@arms_per_sent = lhist($a, 0, 16, 1);
+			if ($s < @maxsent) {
+				@displacement = hist(@maxsent - $s);
+				if ($a > 0) {
+					if (@maxarmed > 0) {
+						@inv_late_armed_leader_armed = count();
+					} else {
+						@inv_late_armed_leader_fresh = count();
+					}
+				} else {
+					if (@maxarmed > 0) {
+						@inv_late_fresh_leader_armed = count();
+					} else {
+						@inv_late_fresh_leader_fresh = count();
+					}
+				}
+			} else {
+				@maxsent = $s;
+				@maxarmed = $a;
+			}
+			delete(@sub[$r]);
+			delete(@armed[$r]);
+		}
+	}
+}
+
+END
+{
+	clear(@sub);
+	clear(@armed);
+	clear(@cur);
+	clear(@next);
+	clear(@maxsent);
+	clear(@maxarmed);
+}
