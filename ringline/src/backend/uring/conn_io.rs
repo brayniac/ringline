@@ -725,6 +725,7 @@ impl DriverIo for Driver {
         // task. A `POLLOUT` meanwhile is no use.
         let state = &driver.send_queues[ci];
         if !state.queue.is_empty()
+            || state.unsealed.is_some()
             || state.waiting_send.is_some()
             || state.resubmit_queued
             || (fut.rechecking && state.in_flight)

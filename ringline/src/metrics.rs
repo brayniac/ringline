@@ -225,7 +225,15 @@ pub mod ring {
     /// tasks, because the tasks polled so far had sealed `SUBMIT_AFTER_SEALED`
     /// (64 KiB) of TLS records. The submit after the last task is not counted.
     pub const SUBMIT_MID_PASS: usize = 11;
-    pub const COUNT: usize = 12;
+    /// io_uring: pieces of piecewise TLS sends sealed when the pieces
+    /// queued ahead of them had completed (`Driver::seal_tail`). The first
+    /// piece, sealed when the send is made, is not counted.
+    pub const TLS_PIECE_SEALED: usize = 12;
+    /// io_uring: submits a worker made partway through a completion batch,
+    /// because its completions had sealed `SUBMIT_AFTER_SEALED` (64 KiB) of
+    /// TLS records.
+    pub const SUBMIT_MID_DRAIN: usize = 13;
+    pub const COUNT: usize = 14;
 }
 
 /// Slot indices for `RECV_RING`: copies in the receive path.
@@ -463,6 +471,16 @@ pub fn init_metadata() {
         "send_fixed_buffer".into(),
     );
     RING.insert_metadata(ring::SUBMIT_MID_PASS, "op".into(), "submit_mid_pass".into());
+    RING.insert_metadata(
+        ring::TLS_PIECE_SEALED,
+        "op".into(),
+        "tls_piece_sealed".into(),
+    );
+    RING.insert_metadata(
+        ring::SUBMIT_MID_DRAIN,
+        "op".into(),
+        "submit_mid_drain".into(),
+    );
 
     POOL.insert_metadata(pool::SEND_EXHAUSTED, "op".into(), "send_exhausted".into());
     POOL.insert_metadata(pool::TIMER_EXHAUSTED, "op".into(), "timer_exhausted".into());
@@ -562,6 +580,8 @@ mod tests {
             ring::PUSH_RETRY_WAITS,
             ring::SEND_FIXED_BUFFER,
             ring::SUBMIT_MID_PASS,
+            ring::TLS_PIECE_SEALED,
+            ring::SUBMIT_MID_DRAIN,
         ] {
             assert!(RING.increment(idx), "RING[{idx}] out of bounds");
         }

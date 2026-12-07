@@ -36,6 +36,102 @@ pub(crate) struct SealedOutput {
     pub dirty: bool,
 }
 
+/// The rest of a large TLS application-data send, sealed one piece at a time
+/// (RINGLINE-56, docs/journal/2026-12-tls-piecewise-sealing.md).
+///
+/// A send longer than two pieces (`tls_send_piece`) seals its first piece
+/// when it is made and keeps the rest here. `Driver::submit_next_queued_inner`
+/// seals the next piece once the connection's queue is empty and nothing
+/// before it waits as sealed output, so the kernel copies each piece shortly
+/// after it is sealed. Records are sealed in queue order: a piece is sealed
+/// only after everything queued ahead of it, and any other sealing on the
+/// connection seals the whole rest first (`seal_unsealed_all`).
+///
+/// `permit` holds the send's reserved slots that no piece has used yet, so a
+/// piece cannot run out of slots after rustls has spent sequence numbers on
+/// it. The send's id rides on the last piece's final slot.
+#[cfg(has_io_uring)]
+pub(crate) struct UnsealedTail {
+    /// The plaintext no piece has sealed, from `offset`.
+    pub plaintext: Vec<u8>,
+    pub offset: usize,
+    pub permit: crate::buffer::send_copy::SlotReservation,
+    /// The awaited send this tail completes, and the length it reports.
+    pub send_id: Option<(crate::runtime::send_completion::SendId, u32)>,
+}
+
+#[cfg(has_io_uring)]
+impl std::fmt::Debug for UnsealedTail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnsealedTail")
+            .field("remaining", &(self.plaintext.len() - self.offset))
+            .field("slots", &self.permit.remaining())
+            .finish()
+    }
+}
+
+/// The plaintext a TLS send seals at a time once it is longer than two of
+/// them, rounded down to whole records by the caller; 0 seals every send
+/// whole. 64 KiB, or `RINGLINE_EXP_TLS_PIECE` (bytes) read once per process:
+/// an experiment knob, not for merging.
+#[cfg(has_io_uring)]
+pub(crate) fn tls_send_piece() -> usize {
+    static PIECE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PIECE.get_or_init(|| {
+        std::env::var("RINGLINE_EXP_TLS_PIECE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(64 * 1024)
+    })
+}
+
+/// `piece` rounded down to whole records of `record` plaintext bytes, at
+/// least one record; 0 when either is 0. Pieces of whole records keep the
+/// send's records within the bound its slots were reserved for
+/// (`CiphertextCapacity::slots_unbuffered`): every slot but each piece's last
+/// carries a full record, and only the send's last piece ends short.
+#[cfg(has_io_uring)]
+pub(crate) fn piece_len(piece: usize, record: usize) -> usize {
+    if piece == 0 || record == 0 {
+        return 0;
+    }
+    (piece / record).max(1) * record
+}
+
+#[cfg(has_io_uring)]
+thread_local! {
+    /// Buffers of finished tails, kept so a worker does not allocate (and
+    /// the kernel zero) a large buffer per send.
+    static TAIL_SPARES: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The most finished tail buffers a worker keeps.
+#[cfg(has_io_uring)]
+const TAIL_SPARES_MAX: usize = 64;
+
+/// A buffer holding a copy of `rest`, reused from a finished tail when the
+/// worker has one.
+#[cfg(has_io_uring)]
+pub(crate) fn tail_buffer(rest: &[u8]) -> Vec<u8> {
+    let mut v = TAIL_SPARES
+        .with(|s| s.borrow_mut().pop())
+        .unwrap_or_default();
+    v.clear();
+    v.extend_from_slice(rest);
+    v
+}
+
+/// Keep a finished tail's buffer for [`tail_buffer`].
+#[cfg(has_io_uring)]
+pub(crate) fn recycle_tail_buffer(v: Vec<u8>) {
+    TAIL_SPARES.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.len() < TAIL_SPARES_MAX {
+            s.push(v);
+        }
+    });
+}
+
 /// The most sealed output one connection holds, unless one send-pool slot is
 /// larger: then one slot's worth.
 #[cfg(has_io_uring)]
@@ -197,6 +293,12 @@ pub(crate) struct ConnSendState {
     /// it once the connection's own sends have drained, or drops it.
     #[cfg(has_io_uring)]
     pub sealed: Option<SealedOutput>,
+    /// The plaintext of a large TLS send that has not been sealed yet
+    /// ([`UnsealedTail`]). It follows every entry in `queue` on the wire, so
+    /// anything else this connection seals (a later send, the close_notify)
+    /// first seals all of it.
+    #[cfg(has_io_uring)]
+    pub unsealed: Option<UnsealedTail>,
     /// `abort` ran for the current occupant (`SendHalf::abort`). Every send
     /// started afterwards is refused with `ConnectionAborted`
     /// ([`closing_refusal`](Self::closing_refusal)), and on mio no more
@@ -372,6 +474,8 @@ impl ConnSendState {
             on_send_backstop: false,
             #[cfg(has_io_uring)]
             sealed: None,
+            #[cfg(has_io_uring)]
+            unsealed: None,
             aborted: false,
             #[cfg(has_io_uring)]
             disconnect: Disconnect::None,
@@ -906,12 +1010,12 @@ impl<'b, 'a> SendBuilder<'b, 'a> {
         // A guard may return a different slice than `guard` measured; the
         // completion reports the plaintext this send encrypts.
         let len = send_len(plaintext.len())?;
-        let sends = self.ctx.encrypt_tls_send(self.conn, &plaintext)?;
-        if let Some(id) = self.send_id {
-            self.ctx.attach_send_id(sends.last(), id, len);
+        let id = self.send_id;
+        self.ctx
+            .send_tls(self.conn, &plaintext, id.map(|id| (id, len)))?;
+        if id.is_some() {
             self.ctx.parts_id_carried = true;
         }
-        self.ctx.queue_built_sends(self.conn.index, sends);
         Ok(())
     }
 

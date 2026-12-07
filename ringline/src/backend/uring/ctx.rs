@@ -122,7 +122,7 @@ impl<'a> DriverCtx<'a> {
         &mut self,
         conn: ConnId,
         data: &[u8],
-    ) -> io::Result<Vec<BuiltSend>> {
+    ) -> io::Result<(Vec<BuiltSend>, Option<crate::handler::UnsealedTail>)> {
         // SAFETY: read-only probe; see the `tls_table` field's contract.
         if unsafe { (*self.core.tls_table).close_notify_sent(conn.index) } {
             return Err(close_notify_sent_error());
@@ -162,6 +162,46 @@ impl<'a> DriverCtx<'a> {
                 ));
             }
         };
+        // A send longer than two pieces seals its first piece now and keeps
+        // the rest, with the slots reserved for it, for the completion path
+        // (`crate::handler::UnsealedTail`). The unbuffered engine only.
+        let piece = if cfg!(feature = "tls-buffered") {
+            0
+        } else {
+            let f = tls_table
+                .get_mut(conn.index)
+                .map_or(0, |c| c.max_plaintext_per_record);
+            crate::handler::piece_len(crate::handler::tls_send_piece(), f)
+        };
+        if piece > 0 && data.len() > 2 * piece {
+            let result = crate::tls::backend_uring::encrypt_to_sends(
+                tls_table,
+                self.core.send_copy_pool,
+                conn.index,
+                conn.generation,
+                &data[..piece],
+                &mut permit,
+                false,
+            );
+            return match result {
+                Ok(sends) => {
+                    let tail = crate::handler::UnsealedTail {
+                        plaintext: crate::handler::tail_buffer(&data[piece..]),
+                        offset: 0,
+                        permit,
+                        send_id: None,
+                    };
+                    Ok((sends, Some(tail)))
+                }
+                Err(e) => {
+                    self.core.send_copy_pool.release_reservation(permit);
+                    let marking = self.core.send_copy_pool.pause_passing();
+                    self.close(conn);
+                    self.core.send_copy_pool.resume_passing(marking);
+                    Err(e)
+                }
+            };
+        }
         let result = crate::tls::backend_uring::encrypt_to_sends(
             tls_table,
             self.core.send_copy_pool,
@@ -169,12 +209,13 @@ impl<'a> DriverCtx<'a> {
             conn.generation,
             data,
             &mut permit,
+            true,
         );
         // The slots encryption did not use go back before anything else
         // allocates, the close's close_notify included.
         self.core.send_copy_pool.release_reservation(permit);
         match result {
-            Ok(sends) => Ok(sends),
+            Ok(sends) => Ok((sends, None)),
             Err(e) => {
                 // `encrypt_to_sends` released every slot it took, but any
                 // record it sealed first spent a sequence number.
@@ -182,6 +223,103 @@ impl<'a> DriverCtx<'a> {
                 // The close queues a close_notify into pool slots. Those
                 // belong to no passing send, so a send that was passing a
                 // head stops marking around it.
+                let marking = self.core.send_copy_pool.pause_passing();
+                self.close(conn);
+                self.core.send_copy_pool.resume_passing(marking);
+                Err(e)
+            }
+        }
+    }
+
+    /// Seal `data` for `conn` and queue its records, attaching `id` (the
+    /// awaited send and the length it reports) to the record whose
+    /// completion ends the send. A send longer than two pieces queues its
+    /// first piece and leaves the rest as the connection's
+    /// [`UnsealedTail`](crate::handler::UnsealedTail).
+    ///
+    /// An earlier send's tail is sealed whole first: it precedes `data` on
+    /// the wire, so its records must take the earlier sequence numbers.
+    pub(crate) fn send_tls(
+        &mut self,
+        conn: ConnId,
+        data: &[u8],
+        id: Option<(crate::runtime::send_completion::SendId, u32)>,
+    ) -> io::Result<()> {
+        self.seal_unsealed_all(conn)?;
+        let (sends, tail) = self.encrypt_tls_send(conn, data)?;
+        match (tail, id) {
+            (Some(mut tail), id) => {
+                tail.send_id = id;
+                // A tail is never left with nothing queued ahead of it, so
+                // `submit_next_queued_inner` reaches it.
+                debug_assert!(!sends.is_empty());
+                self.queue_built_sends(conn.index, sends);
+                self.core.send_queues[conn.index as usize].unsealed = Some(tail);
+            }
+            (None, Some((id, len))) => {
+                self.attach_send_id(sends.last(), id, len);
+                self.queue_built_sends(conn.index, sends);
+            }
+            (None, None) => self.queue_built_sends(conn.index, sends),
+        }
+        Ok(())
+    }
+
+    /// Seal and queue all of `conn`'s [`UnsealedTail`](crate::handler::UnsealedTail),
+    /// if it has one, before something else on the connection is sealed.
+    ///
+    /// Sealed output waiting for slots (`ConnSendState::sealed`) was sealed
+    /// before the tail and must reach the wire first, but it is not in the
+    /// queue yet; sealing the tail now would put the tail ahead of it. In
+    /// that case the tail is dropped, its send fails, and the connection is
+    /// closed. Sends are admitted behind a waiting sealed ticket, so a send
+    /// is not expected to find one here.
+    pub(crate) fn seal_unsealed_all(&mut self, conn: ConnId) -> io::Result<()> {
+        let ci = conn.index as usize;
+        let Some(mut tail) = self.core.send_queues[ci].unsealed.take() else {
+            return Ok(());
+        };
+        let result = if self.core.send_queues[ci].sealed.is_some() {
+            debug_assert!(
+                false,
+                "a TLS send found sealed output waiting behind a tail"
+            );
+            Err(io::Error::other(
+                "sealed output waits ahead of an unsealed TLS send",
+            ))
+        } else {
+            // SAFETY: see the `tls_table` field's contract.
+            let tls_table = unsafe { &mut *self.core.tls_table };
+            crate::tls::backend_uring::encrypt_to_sends(
+                tls_table,
+                self.core.send_copy_pool,
+                conn.index,
+                conn.generation,
+                &tail.plaintext[tail.offset..],
+                &mut tail.permit,
+                true,
+            )
+        };
+        let crate::handler::UnsealedTail {
+            plaintext,
+            permit,
+            send_id,
+            ..
+        } = tail;
+        crate::handler::recycle_tail_buffer(plaintext);
+        self.core.send_copy_pool.release_reservation(permit);
+        match result {
+            Ok(sends) => {
+                if let Some((id, len)) = send_id {
+                    self.attach_send_id(sends.last(), id, len);
+                }
+                self.queue_built_sends(conn.index, sends);
+                Ok(())
+            }
+            Err(e) => {
+                if let Some((id, _)) = send_id {
+                    self.settled_sends_push(id, Err(io::Error::new(e.kind(), e.to_string())));
+                }
                 let marking = self.core.send_copy_pool.pause_passing();
                 self.close(conn);
                 self.core.send_copy_pool.resume_passing(marking);
@@ -955,17 +1093,14 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
                     data.len(),
                 )?;
             }
-            let sends = self.encrypt_tls_send(conn, data)?;
-            if let Some(id) = id {
-                self.attach_send_id(sends.last(), id, total);
-            }
             // Route every ciphertext chunk through the per-connection
             // send queue: io_uring doesn't order independent SQEs, and
             // a partial-send resubmit would interleave chunks on the
-            // wire (bad_record_mac at the peer). Infallible: rustls has
-            // already advanced its record sequence, so the ciphertext
-            // must reach the wire — SQ pressure parks it, never drops it.
-            self.queue_built_sends(conn.index, sends);
+            // wire (bad_record_mac at the peer). Infallible once sealed:
+            // rustls has already advanced its record sequence, so the
+            // ciphertext must reach the wire — SQ pressure parks it, never
+            // drops it.
+            self.send_tls(conn, data, id.map(|id| (id, total)))?;
             return Ok(());
         }
 
@@ -1142,6 +1277,21 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
     /// wire), then the deferred Close SQE is submitted by the event loop's
     /// `try_finalize_close`.
     fn close(&mut self, conn: ConnId) {
+        // The rest of a piecewise TLS send precedes the close_notify on the
+        // wire, so it is sealed before the alert. A failure closes the
+        // connection from inside `seal_unsealed_all`.
+        if self.core.send_queues[conn.index as usize]
+            .unsealed
+            .is_some()
+            && self.core.connections.get(conn.index).is_some_and(|c| {
+                c.generation == conn.generation
+                    && !c.close_requested()
+                    && matches!(c.write, crate::connection::WriteHalf::Open)
+            })
+            && self.seal_unsealed_all(conn).is_err()
+        {
+            return;
+        }
         if let Some(conn_state) = self.core.connections.get_mut(conn.index) {
             if conn_state.generation != conn.generation {
                 return;
@@ -1255,7 +1405,11 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
             return;
         }
         let state = &self.core.send_queues[idx];
-        if state.in_flight || !state.queue.is_empty() || state.sealed.is_some() {
+        if state.in_flight
+            || !state.queue.is_empty()
+            || state.sealed.is_some()
+            || state.unsealed.is_some()
+        {
             // Defer until the send queue drains (submit_next_queued issues it).
             cs.write = crate::connection::WriteHalf::ShutdownPending;
         } else {

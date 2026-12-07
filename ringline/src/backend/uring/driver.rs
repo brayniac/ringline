@@ -1551,9 +1551,10 @@ impl Driver {
         // Queued-but-unsubmitted sends from the previous occupant hold
         // pool/slab resources; no SQE was submitted for them, so no CQE
         // will release them — do it here.
-        let had_queue = !state.queue.is_empty();
+        let had_queue = !state.queue.is_empty() || state.unsealed.is_some();
         let settles = Self::release_queued_sends(
             &mut state.queue,
+            &mut state.unsealed,
             &mut self.send_slab,
             &mut self.send_copy_pool,
         );
@@ -2023,6 +2024,19 @@ impl Driver {
         if self.place_sealed_at_close(conn_index) {
             return;
         }
+        // The rest of a piecewise TLS send, held back while sealed output
+        // waited, goes out before the Close; its completion registers the
+        // connection for the drain again.
+        if self.send_queues[conn_index as usize].unsealed.is_some() {
+            self.send_queues[conn_index as usize].in_flight = true;
+            if self.submit_next_queued(conn_index) {
+                return;
+            }
+            if !self.send_queues[conn_index as usize].queue.is_empty() {
+                // Parked on a full SQ; `drain_send_retries` pushes it.
+                return;
+            }
+        }
         let st = &mut self.send_queues[conn_index as usize];
         st.close_pending = false;
         // From here the Close is committed (submitted below, or queued for
@@ -2173,9 +2187,10 @@ impl Driver {
             self.drop_retained_close_notify_flag(conn_index);
         }
         let state = &mut self.send_queues[ci];
-        let had_queue = !state.queue.is_empty();
+        let had_queue = !state.queue.is_empty() || state.unsealed.is_some();
         let settles = Self::release_queued_sends(
             &mut state.queue,
+            &mut state.unsealed,
             &mut self.send_slab,
             &mut self.send_copy_pool,
         );
@@ -2261,9 +2276,10 @@ impl Driver {
         // drop it with the queued sends.
         self.drop_sealed(conn_index);
         let state = &mut self.send_queues[conn_index as usize];
-        let had_queue = !state.queue.is_empty();
+        let had_queue = !state.queue.is_empty() || state.unsealed.is_some();
         let settles = Self::release_queued_sends(
             &mut state.queue,
+            &mut state.unsealed,
             &mut self.send_slab,
             &mut self.send_copy_pool,
         );
@@ -2330,7 +2346,7 @@ impl Driver {
     /// passes a waiting head. Meaningful only while `track_room_waits` is set.
     pub(crate) fn send_idle(&self, conn_index: u32) -> bool {
         let state = &self.send_queues[conn_index as usize];
-        state.queue.is_empty() && !state.in_flight && !state.room_waited
+        state.queue.is_empty() && !state.in_flight && !state.room_waited && state.unsealed.is_none()
     }
 
     /// [`submit_next_queued`](Self::submit_next_queued) without clearing the
@@ -2338,6 +2354,23 @@ impl Driver {
     /// a parked head and has no finished send.
     pub(crate) fn submit_next_queued_inner(&mut self, conn_index: u32) -> bool {
         let ci = conn_index as usize;
+
+        // Everything queued ahead of a piecewise TLS send's tail has gone
+        // into the kernel and completed: seal its next piece now, so the
+        // kernel copies it while it is still in the cache. Not while sealed
+        // output waits for slots: that was sealed earlier and goes first,
+        // and its completion comes back here. Not once the Close is
+        // committed.
+        let state = &self.send_queues[ci];
+        if state.queue.is_empty()
+            && state.unsealed.is_some()
+            && state.sealed.is_none()
+            && !state.close_submitted
+            && let Some(sends) = self.seal_tail(conn_index, false)
+        {
+            crate::metrics::RING.increment(crate::metrics::ring::TLS_PIECE_SEALED);
+            self.send_queues[ci].queue.extend(sends);
+        }
 
         let generation = self.connections.generation(conn_index);
         if let Some(pushed) = submit_coalesced_run(
@@ -2393,6 +2426,7 @@ impl Driver {
         // unless sealed output still waits: its sends, once served, come
         // back here.
         if self.send_queues[conn_index as usize].sealed.is_none()
+            && self.send_queues[conn_index as usize].unsealed.is_none()
             && let Some(cs) = self.connections.get_mut(conn_index)
             && matches!(cs.write, WriteHalf::ShutdownPending)
         {
@@ -2483,6 +2517,15 @@ impl Driver {
             .is_some_and(|c| !matches!(c.write, crate::connection::WriteHalf::Open))
         {
             return;
+        }
+        // The rest of a piecewise TLS send precedes the alert on the wire.
+        // With sealed output waiting it cannot be sealed in order, and
+        // `seal_tail` drops it and closes the connection.
+        if self.send_queues[conn_index as usize].unsealed.is_some() {
+            match self.seal_tail(conn_index, true) {
+                Some(mut sends) => self.queue_built_sends(conn_index, &mut sends),
+                None => return,
+            }
         }
         let generation = self.connections.generation(conn_index);
         let mut sends = Vec::new();
@@ -2670,6 +2713,100 @@ impl Driver {
     /// pressure rather than failing, so every entry is committed in order
     /// and nothing needs releasing here. `sends` is drained, not consumed,
     /// so the caller can keep the `Vec`'s allocation as scratch.
+    /// Seal the next piece of `conn_index`'s
+    /// [`UnsealedTail`](crate::handler::UnsealedTail), or all of it with
+    /// `all`, and return its sends for the caller to queue. The piece that
+    /// ends the tail carries the send's id and returns its unused slots.
+    ///
+    /// `None` when there is no tail, or when it cannot be sealed: sealed
+    /// output waits ahead of it (`all` only; the piece path does not call
+    /// this then), or encryption failed. Then the tail is dropped, its send
+    /// fails, and the connection is closed: by then rustls may have spent
+    /// sequence numbers that no ciphertext will carry.
+    pub(crate) fn seal_tail(
+        &mut self,
+        conn_index: u32,
+        all: bool,
+    ) -> Option<Vec<crate::handler::BuiltSend>> {
+        let ci = conn_index as usize;
+        let mut tail = self.send_queues[ci].unsealed.take()?;
+        let generation = self.connections.generation(conn_index);
+        let rest = tail.plaintext.len() - tail.offset;
+        let piece = if all {
+            rest
+        } else {
+            let f = self
+                .tls_table
+                .as_mut()
+                .and_then(|t| t.get_mut(conn_index))
+                .map_or(0, |c| c.max_plaintext_per_record);
+            match crate::handler::piece_len(crate::handler::tls_send_piece(), f) {
+                // The last piece takes up to two pieces' worth, so a send
+                // never ends in a short piece.
+                p if p > 0 && rest > 2 * p => p,
+                _ => rest,
+            }
+        };
+        let last = piece == rest;
+        let result = match self.tls_table.as_mut() {
+            Some(tls) if self.send_queues[ci].sealed.is_none() => {
+                crate::tls::backend_uring::encrypt_to_sends(
+                    tls,
+                    &mut self.send_copy_pool,
+                    conn_index,
+                    generation,
+                    &tail.plaintext[tail.offset..tail.offset + piece],
+                    &mut tail.permit,
+                    last,
+                )
+            }
+            _ => Err(io::Error::other(
+                "sealed output waits ahead of an unsealed TLS send",
+            )),
+        };
+        match result {
+            Ok(sends) if !last => {
+                tail.offset += piece;
+                self.send_queues[ci].unsealed = Some(tail);
+                Some(sends)
+            }
+            Ok(sends) => {
+                let crate::handler::UnsealedTail {
+                    plaintext,
+                    permit,
+                    send_id,
+                    ..
+                } = tail;
+                crate::handler::recycle_tail_buffer(plaintext);
+                self.send_copy_pool.release_reservation(permit);
+                self.capacity_released = true;
+                if let Some((id, len)) = send_id {
+                    match sends.last() {
+                        Some(b) => self.send_copy_pool.set_send_id(b.pool_slot, id, len),
+                        None => self.settled_sends.push_back((id, Ok(len))),
+                    }
+                }
+                Some(sends)
+            }
+            Err(e) => {
+                let crate::handler::UnsealedTail {
+                    plaintext,
+                    permit,
+                    send_id,
+                    ..
+                } = tail;
+                crate::handler::recycle_tail_buffer(plaintext);
+                self.send_copy_pool.release_reservation(permit);
+                if let Some((id, _)) = send_id {
+                    self.settled_sends.push_back((id, Err(e)));
+                }
+                self.capacity_released = true;
+                self.close_connection(conn_index);
+                None
+            }
+        }
+    }
+
     pub(crate) fn queue_built_sends(
         &mut self,
         conn_index: u32,
@@ -2683,9 +2820,10 @@ impl Driver {
     /// Drain and release all queued sends for a connection.
     pub(crate) fn drain_conn_send_queue(&mut self, conn_index: u32) {
         let state = &mut self.send_queues[conn_index as usize];
-        let had_queue = !state.queue.is_empty();
+        let had_queue = !state.queue.is_empty() || state.unsealed.is_some();
         let settles = Self::release_queued_sends(
             &mut state.queue,
+            &mut state.unsealed,
             &mut self.send_slab,
             &mut self.send_copy_pool,
         );
@@ -2722,10 +2860,24 @@ impl Driver {
     #[must_use = "queued awaited sends must be failed onto Driver::settled_sends"]
     pub(crate) fn release_queued_sends(
         queue: &mut VecDeque<BuiltSend>,
+        unsealed: &mut Option<crate::handler::UnsealedTail>,
         send_slab: &mut InFlightSendSlab,
         send_copy_pool: &mut SendCopyPool,
     ) -> Vec<SendId> {
         let mut ids = Vec::new();
+        // A piecewise TLS send's unsealed rest: its unused slots go back and
+        // its send fails with the queued ones.
+        if let Some(tail) = unsealed.take() {
+            let crate::handler::UnsealedTail {
+                plaintext,
+                permit,
+                send_id,
+                ..
+            } = tail;
+            crate::handler::recycle_tail_buffer(plaintext);
+            send_copy_pool.release_reservation(permit);
+            ids.extend(send_id.map(|(id, _)| id));
+        }
         for built in queue.drain(..) {
             if built.pool_slot == u16::MAX && built.slab_idx == u16::MAX {
                 continue;

@@ -1011,6 +1011,21 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         executor.collect_wakeups();
     }
 
+    /// Submit the ring partway through a completion batch once its
+    /// completions have sealed `SUBMIT_AFTER_SEALED` bytes of TLS records:
+    /// the next pieces of piecewise TLS sends (`Driver::seal_tail`), sealed
+    /// as the pieces before them complete. The kernel copies them inside
+    /// this `io_uring_enter`, before later completions seal more
+    /// (RINGLINE-56). The CQEs it posts are reaped by the next drain.
+    fn submit_sealed_mid_drain(&mut self) {
+        if self.driver.send_copy_pool.sealed_bytes() >= SUBMIT_AFTER_SEALED {
+            self.driver.send_copy_pool.take_sealed_bytes();
+            metrics::RING.increment(metrics::ring::SUBMIT_MID_DRAIN);
+            // A refused submit leaves the SQEs queued for the next flush.
+            let _ = self.driver.ring.flush();
+        }
+    }
+
     fn drain_completions(&mut self) {
         // One arrival timestamp per batch for queued UDP datagrams (a vDSO
         // clock call per packet showed up on the hot path).
@@ -1035,6 +1050,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 }
                 self.driver.cqe_cursor = i + 1;
                 self.dispatch_cqe(user_data_raw, result, flags);
+                self.submit_sealed_mid_drain();
                 // Check the clock every 16 CQEs to amortise Instant::now() cost.
                 if (i & 0xF) == 0xF {
                     let now = Instant::now();
@@ -1054,6 +1070,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 }
                 self.driver.cqe_cursor = i + 1;
                 self.dispatch_cqe(user_data_raw, result, flags);
+                self.submit_sealed_mid_drain();
             }
         }
         // A completion in this batch can close a connection whose own task
@@ -2758,6 +2775,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         let state = &mut self.driver.send_queues[conn_index as usize];
         if state.writable_blocked
             && state.queue.is_empty()
+            && state.unsealed.is_none()
             && state.waiting_send.is_none()
             && !state.resubmit_queued
             && let Some(task) = state.writable_task.take()
@@ -16125,6 +16143,257 @@ mod tests {
             512
         );
         assert_eq!(el.driver.send_copy_pool.free_count(), free_before);
+    }
+
+    // ── Piecewise TLS sealing (RINGLINE-56) ─────────────────────────────
+
+    /// A loop whose pool holds a 20-record TLS send, with its slack record.
+    #[cfg(not(feature = "tls-buffered"))]
+    fn tls_piecewise_test_loop() -> AsyncEventLoop<NoopHandler> {
+        make_test_loop_with_config(
+            test_config_builder()
+                .send_pool(32, 16448)
+                .build()
+                .expect("valid config"),
+        )
+    }
+
+    /// Plaintext whose every 1000-byte run differs from its neighbours, so
+    /// a reordering shows in the decrypted bytes.
+    #[cfg(not(feature = "tls-buffered"))]
+    fn patterned(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i / 1000) as u8 ^ (i as u8)).collect()
+    }
+
+    /// The plaintext of `conn_index`'s tail that no piece has sealed.
+    #[cfg(not(feature = "tls-buffered"))]
+    fn unsealed_len(el: &AsyncEventLoop<NoopHandler>, conn_index: u32) -> Option<usize> {
+        el.driver.send_queues[conn_index as usize]
+            .unsealed
+            .as_ref()
+            .map(|t| t.plaintext.len() - t.offset)
+    }
+
+    /// Run the loop and read the peer until `conn_index` has nothing queued,
+    /// in flight or unsealed. The peer reads as it goes, so sends larger than
+    /// the socket buffer finish.
+    #[cfg(not(feature = "tls-buffered"))]
+    fn drive_tls_to_peer(
+        el: &mut AsyncEventLoop<NoopHandler>,
+        conn_index: u32,
+        peer: &std::os::fd::OwnedFd,
+    ) -> Vec<u8> {
+        let mut wire = Vec::new();
+        let mut buf = [0u8; 65536];
+        for _ in 0..2000 {
+            while let Some(n) = try_recv(peer, &mut buf) {
+                if n == 0 {
+                    break;
+                }
+                wire.extend_from_slice(&buf[..n]);
+            }
+            let st = &el.driver.send_queues[conn_index as usize];
+            if !st.in_flight && st.unsealed.is_none() && st.queue.is_empty() {
+                break;
+            }
+            el.driver
+                .ring
+                .submit_and_wait_timeout(1, std::time::Duration::from_millis(10))
+                .expect("submit_and_wait_timeout failed");
+            el.drain_completions();
+        }
+        let st = &el.driver.send_queues[conn_index as usize];
+        assert!(
+            !st.in_flight && st.unsealed.is_none(),
+            "the piecewise send did not drain"
+        );
+        while let Some(n) = try_recv(peer, &mut buf) {
+            if n == 0 {
+                break;
+            }
+            wire.extend_from_slice(&buf[..n]);
+        }
+        wire
+    }
+
+    /// `piece_len` rounds to whole records and never below one.
+    #[test]
+    fn piece_len_rounds_down_to_whole_records() {
+        use crate::handler::piece_len;
+        assert_eq!(piece_len(65536, 16384), 65536);
+        assert_eq!(piece_len(65535, 16384), 49152);
+        assert_eq!(piece_len(1000, 16384), 16384);
+        assert_eq!(piece_len(0, 16384), 0);
+        assert_eq!(piece_len(65536, 0), 0);
+    }
+
+    /// A TLS send of five pieces seals one piece when it is made, keeps the
+    /// rest unsealed, and seals each later piece only once the pieces ahead
+    /// of it have completed. The peer decrypts every byte in order, and the
+    /// awaited send settles once, with its whole length, after the last
+    /// piece.
+    #[cfg(not(feature = "tls-buffered"))]
+    #[test]
+    fn piecewise_tls_send_seals_the_next_piece_on_completion() {
+        let piece = crate::handler::tls_send_piece();
+        if piece != 64 * 1024 {
+            return; // RINGLINE_EXP_TLS_PIECE overrides the default.
+        }
+        let mut el = tls_piecewise_test_loop();
+        let conn_index = accept_connection(&mut el);
+        let generation = el.driver.connections.generation(conn_index);
+        let token = crate::handler::ConnId::new(conn_index, generation);
+        let (_ours, peer_fd) = attach_socketpair(&mut el, conn_index);
+        let mut peer = install_handshaked_tls_with_peer(&mut el, conn_index);
+        let free_before = el.driver.send_copy_pool.free_count();
+
+        let data = patterned(5 * piece);
+        let id = admit_bounded_send(&mut el, token, &data, 21);
+
+        // One piece is sealed: four records, one slot each.
+        assert_eq!(unsealed_len(&el, conn_index), Some(4 * piece));
+        let st = &el.driver.send_queues[conn_index as usize];
+        assert_eq!(
+            st.unsealed.as_ref().unwrap().permit.remaining(),
+            21 - 4,
+            "the first piece took four of the reserved slots"
+        );
+
+        // The first piece's completion seals the second, and no more.
+        el.driver
+            .ring
+            .submit_and_wait(1)
+            .expect("submit_and_wait failed");
+        el.drain_completions();
+        assert_eq!(
+            unsealed_len(&el, conn_index),
+            Some(3 * piece),
+            "one completion seals one piece"
+        );
+        el.drain_settled_sends();
+        assert!(
+            el.executor.take_send_result(id).is_none(),
+            "the send settles after its last piece, not its first"
+        );
+
+        let wire = drive_tls_to_peer(&mut el, conn_index, &peer_fd);
+        assert_eq!(
+            peer.decrypt(&wire).as_deref(),
+            Ok(&data[..]),
+            "every piece decrypts, in order"
+        );
+        el.drain_settled_sends();
+        assert_eq!(
+            el.executor
+                .take_send_result(id)
+                .expect("the send settled")
+                .expect("the send succeeded"),
+            data.len() as u32
+        );
+        assert_eq!(el.driver.send_copy_pool.free_count(), free_before);
+    }
+
+    /// A send of at most two pieces is sealed whole, as before.
+    #[cfg(not(feature = "tls-buffered"))]
+    #[test]
+    fn tls_send_of_two_pieces_is_sealed_whole() {
+        let piece = crate::handler::tls_send_piece();
+        if piece != 64 * 1024 {
+            return;
+        }
+        let mut el = tls_piecewise_test_loop();
+        let conn_index = accept_connection(&mut el);
+        let generation = el.driver.connections.generation(conn_index);
+        let token = crate::handler::ConnId::new(conn_index, generation);
+        let (_ours, peer_fd) = attach_socketpair(&mut el, conn_index);
+        let mut peer = install_handshaked_tls_with_peer(&mut el, conn_index);
+
+        let data = patterned(2 * piece);
+        {
+            let mut ctx = el.driver.make_ctx();
+            ctx.send(token, &data).expect("the pool covers it");
+        }
+        assert_eq!(unsealed_len(&el, conn_index), None);
+        let wire = drive_tls_to_peer(&mut el, conn_index, &peer_fd);
+        assert_eq!(peer.decrypt(&wire).as_deref(), Ok(&data[..]));
+    }
+
+    /// A send made while an earlier send still has unsealed plaintext seals
+    /// all of that first, so the earlier send's bytes precede it on the wire.
+    #[cfg(not(feature = "tls-buffered"))]
+    #[test]
+    fn tls_send_behind_a_tail_follows_all_of_it() {
+        let piece = crate::handler::tls_send_piece();
+        if piece != 64 * 1024 {
+            return;
+        }
+        let mut el = tls_piecewise_test_loop();
+        let conn_index = accept_connection(&mut el);
+        let generation = el.driver.connections.generation(conn_index);
+        let token = crate::handler::ConnId::new(conn_index, generation);
+        let (_ours, peer_fd) = attach_socketpair(&mut el, conn_index);
+        let mut peer = install_handshaked_tls_with_peer(&mut el, conn_index);
+
+        let data = patterned(3 * piece);
+        {
+            let mut ctx = el.driver.make_ctx();
+            ctx.send(token, &data).expect("the pool covers it");
+            assert!(ctx.core.send_queues[conn_index as usize].unsealed.is_some());
+            ctx.send(token, b"next").expect("a small send fits");
+        }
+        assert_eq!(
+            unsealed_len(&el, conn_index),
+            None,
+            "the later send sealed the tail"
+        );
+        let wire = drive_tls_to_peer(&mut el, conn_index, &peer_fd);
+        let mut expected = data.clone();
+        expected.extend_from_slice(b"next");
+        assert_eq!(peer.decrypt(&wire).as_deref(), Ok(&expected[..]));
+    }
+
+    /// An abort with a tail outstanding returns the tail's reserved slots
+    /// and fails its send.
+    #[cfg(not(feature = "tls-buffered"))]
+    #[test]
+    fn abort_releases_a_tls_tail() {
+        let piece = crate::handler::tls_send_piece();
+        if piece != 64 * 1024 {
+            return;
+        }
+        let mut el = tls_piecewise_test_loop();
+        let conn_index = accept_connection(&mut el);
+        let generation = el.driver.connections.generation(conn_index);
+        let token = crate::handler::ConnId::new(conn_index, generation);
+        let (_ours, _peer_fd) = attach_socketpair(&mut el, conn_index);
+        install_handshaked_tls(&mut el, conn_index);
+        let free_before = el.driver.send_copy_pool.free_count();
+
+        let data = patterned(5 * piece);
+        let id = admit_bounded_send(&mut el, token, &data, 21);
+        assert!(unsealed_len(&el, conn_index).is_some());
+        assert!(el.driver.abort(conn_index));
+        assert_eq!(unsealed_len(&el, conn_index), None);
+        // The first piece is in the SQ; its completion returns its slots.
+        for _ in 0..16 {
+            if el.driver.send_copy_pool.free_count() == free_before {
+                break;
+            }
+            el.driver
+                .ring
+                .submit_and_wait_timeout(1, std::time::Duration::from_millis(10))
+                .expect("submit_and_wait_timeout failed");
+            el.drain_completions();
+        }
+        assert_eq!(el.driver.send_copy_pool.free_count(), free_before);
+        el.drain_settled_sends();
+        assert!(
+            el.executor
+                .take_send_result(id)
+                .expect("the send settled")
+                .is_err(),
+            "the aborted send fails"
+        );
     }
 
     /// Series PR 8 on the io_uring side: a bounded TLS send is admitted

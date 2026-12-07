@@ -308,6 +308,7 @@ pub fn encrypt_to_sends(
     generation: u32,
     plaintext: &[u8],
     permit: &mut SlotReservation,
+    settles: bool,
 ) -> io::Result<Vec<BuiltSend>> {
     #[cfg(not(feature = "tls-buffered"))]
     {
@@ -358,7 +359,7 @@ pub fn encrypt_to_sends(
             let (ptr, _) = send_copy_pool.current_ptr_remaining(slot);
             // Final chunk completes the logical send (settles its id, drives
             // the queue via handle_send); intermediates are TLS-internal.
-            let tag = if i + 1 == filled.len() {
+            let tag = if settles && i + 1 == filled.len() {
                 OpTag::Send
             } else {
                 OpTag::TlsSend
@@ -368,14 +369,18 @@ pub fn encrypt_to_sends(
         Ok(built)
     }
     #[cfg(feature = "tls-buffered")]
-    buffered_engine::encrypt_to_sends_buffered(
-        tls_table,
-        send_copy_pool,
-        conn_index,
-        generation,
-        plaintext,
-        permit,
-    )
+    {
+        // The buffered engine seals every send whole.
+        debug_assert!(settles);
+        buffered_engine::encrypt_to_sends_buffered(
+            tls_table,
+            send_copy_pool,
+            conn_index,
+            generation,
+            plaintext,
+            permit,
+        )
+    }
 }
 
 /// Return every slot in `filled` to the pool. Error paths only: a slot that
