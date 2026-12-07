@@ -39,6 +39,14 @@ const USED: usize = 10;
 #[cfg(feature = "tls-buffered")]
 const USED: usize = 9;
 const _: () = assert!(USED < BOUND);
+/// What the connection holds straight after the send. On the unbuffered
+/// engine `LEN` is longer than two 64 KiB pieces, so the send seals its first
+/// piece and its tail keeps the rest of the bound reserved until its last
+/// piece (RINGLINE-56): the whole bound. The buffered engine seals whole.
+#[cfg(not(feature = "tls-buffered"))]
+const HELD: usize = BOUND;
+#[cfg(feature = "tls-buffered")]
+const HELD: usize = USED;
 
 /// What the handler saw: held straight after the send, the worker's
 /// `conn_held_max` then, and held after the send completed.
@@ -154,9 +162,8 @@ fn a_tls_send_holds_the_slots_its_ciphertext_fills() {
         "the send took its {BOUND}-slot bound before encrypting"
     );
     assert_eq!(
-        held, USED,
-        "held straight after the send: the slots the ciphertext fills, not the \
-         {BOUND}-slot bound"
+        held, HELD,
+        "held straight after the send ({USED} slots of ciphertext, a {BOUND}-slot bound)"
     );
     assert_eq!(after, 0, "held after the send completed");
 
