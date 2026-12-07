@@ -101,12 +101,13 @@ echo 1 > /home/anvil/status
     sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq iproute2 >/dev/null
   fi
   if ! command -v bpftrace >/dev/null; then
+    sudo apt-get update -qq
     sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq bpftrace >/dev/null 2>&1 || echo "bpftrace install failed"
   fi
   bpftrace --version 2>&1
   sudo modprobe sch_tbf 2>&1 || echo "modprobe sch_tbf failed (may be built in)"
-  cargo test --locked --release -q -p ringline --test udp_send_order --no-run 2>&1 | tail -3
-  BIN=$(ls -t target/release/deps/udp_send_order-* | grep -v '\.d$' | head -1)
+  # The image may set CARGO_TARGET_DIR, so ask cargo for the path.
+  BIN=$(cargo test --locked --release -q -p ringline --test udp_send_order --no-run --message-format=json | grep -o '"executable":"[^"]*"' | tail -1 | cut -d'"' -f4)
   echo "BIN=$BIN"
   [ -x "$BIN" ] || { echo "NO TEST BINARY"; exit 1; }
   ROUNDS={rounds} COUNT={count} RATE={rate} BIN="$BIN" bash experiments/trace/udp-send-order-ab.sh
