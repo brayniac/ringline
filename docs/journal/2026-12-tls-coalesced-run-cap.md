@@ -1,13 +1,16 @@
 # TLS large replies: a coalesced send run longer than 32 slots
 
-- **Status:** NO-GO on the rack for raising the run cap; EC2 not measured.
-  At 4 MiB a larger cap cut sends per request as predicted and raised worker
-  cycles per request, because `ZeroCopyHeld` refuses a longer run whole more
-  often and a refused run goes out copying. At 1 MiB, where almost nothing
-  is refused, cap 128 against 32 was +1.7% req/s and -1.6% worker cycles per
-  request. Cutting a refused run to the prefix the limit admits (batch b)
-  did not change this: when the limit refuses, zero-copy runs already hold
-  nearly all of their half of the pool, so there is almost no prefix to send.
+- **Status:** NO-GO on the rack for raising the run cap; on EC2 at 1 MiB
+  cap 128 matched multiring, in one run per arm with no floor (BAKEOFF-24).
+  At 4 MiB on the rack a larger cap cut sends per request as predicted and
+  raised worker cycles per request, because `ZeroCopyHeld` refuses a longer
+  run whole more often and a refused run goes out copying. At 1 MiB, where
+  almost nothing is refused, cap 128 against 32 was +1.7% req/s and -1.6%
+  worker cycles per request on the rack, and +3.2% to +3.9% req/s and -3.0%
+  to -3.7% worker cycles on EC2. Cutting a refused run to the prefix the
+  limit admits (batch b) did not change the rack result: when the limit
+  refuses, zero-copy runs already hold nearly all of their half of the
+  pool, so there is almost no prefix to send.
 - **Span:** Dec 2026 · RINGLINE-71 · branch `task/ringline-71-*` on aefaab26
   (0.7.0-alpha.267): 43bcce46 (run cap), d674a7f0 (run shrink) · SystemsLab
   context `01a23e97-0c6d-7088-8562-f507969fc5ec` (cachebench arms labelled
@@ -198,6 +201,56 @@ bakeoff main's `cachebench/rack`; medians of 4, min-max in brackets):
 - IRQ-CPU cycles per request fall with longer runs here too (6.45 to 5.72 M),
   less than worker cycles rise.
 
+## EC2: cap 32 against cap 128 and multiring at 1 MiB (BAKEOFF-24)
+
+Run by the bakeoff session: brayniac/bakeoff PR #14 (d93738d), section
+"EC2: ringline's coalesced-run cap at 1 MiB TLS (RINGLINE-71, BAKEOFF-24)"
+in `cachebench/RESULTS.md`, data in `cachebench/results/ec2-runcap/`.
+c8gn.8xlarge, kernel 7.3.4, TLS, 1 MiB values, 4 workers, 128
+connections, build `bins-rl71-43bc` (tag `bakeoff-rl71` on 43bcce46 in
+brayniac/ringline), 2048-slot pool. Each server ran three arms, one each
+with `PROFILE=0`, `1` and `irq`; the arms are different profile modes, not
+repeats, and no cell has a measured spread. The prediction (cap 128 cuts
+worker-side `tcp_write_xmit` by at least 8 us per request and raises the
+IRQ-side figure by at least 0.01 M cycles; refuted below 4 us) was
+committed in `cachebench/results/ec2-runcap/PREDICTIONS.md` before
+submission.
+
+| | cap 32 | cap 128 | multiring |
+|---|---|---|---|
+| req/s, PROFILE=0 / 1 / irq | 8846 / 8511 / 8877 | 9189 / 8793 / 9157 | 9224 / 8963 / 9241 |
+| worker M cycles/req, PROFILE=0 | 1.258 | 1.212 | 1.207 |
+| IRQ M cycles/req, PROFILE=0 | 0.366 | 0.362 | 0.411 |
+| send calls per request | 2.80 | 1.00 | 1.90 |
+| zero-copy runs per request | 1.80 | 0.90 | - |
+| worker `tcp_write_xmit` under `tcp_sendmsg`, us/req (PROFILE=1) | 84.8 | 75.3 | 74.7 |
+| IRQ `tcp_write_xmit`, M cycles/req (PROFILE=irq), under `tcp_v4_rcv` + under `tcp_tsq_*` | 0.0085 + 0.0108 | 0.0257 + 0.0048 | 0.0574 + 0.0025 |
+| GET p99, PROFILE=0 | 10.8 ms | 8.5 ms | 18.0 ms |
+
+- The prediction held: worker-side `tcp_write_xmit` fell 9.5 us, 9.5 of
+  the 10.1 us by which cap 32 exceeded multiring, and the IRQ-side figure
+  rose 0.0112 M cycles (about 4 us), under `tcp_v4_rcv`. multiring's
+  IRQ-side figure differed by 0.0098 between BAKEOFF-23 and this study, so
+  the direction of the rise is resolved and its size is not.
+- Most of both servers' transmission still runs inside their own
+  `tcp_sendmsg` (75.3 and 74.7 us/req). The BAKEOFF-23 premise that
+  multiring transmits from the ACK path does not hold at this level, so the
+  per-connection append-segment redesign that depended on it is dropped.
+- The profiles do not count calls, so how much of the 9.5 us moved to the
+  IRQ CPUs and how much went with the 1.8 fewer sends per request is
+  unknown.
+- Cap 128 against cap 32: +3.9%, +3.3% and +3.2% req/s and -3.7%, -3.1%
+  and -3.0% worker cycles in the three arm pairs; cap 128 is within 0.5% of
+  multiring in req/s and worker cycles. With one run per arm and no A-vs-A
+  floor on EC2, these are not resolved.
+- The pool limit refused 4 and 5 of about 157,000 runs in the cap 128
+  PROFILE=0 and irq sample windows and none in the other ringline arms,
+  unlike the rack at 4 MiB, where refusals were what made a longer cap
+  cost more.
+- The 9.0 us/req total gap that remains to multiring (PROFILE=1) is in
+  AES-GCM (+3.1), "network and io_uring, other" (+5.1) and other (+3.3),
+  less the copy categories (-2.6); 0.6 us of it is in `tcp_write_xmit`.
+
 ## Outcome
 
 - NO-GO for making a larger cap the default on the rack's evidence. At
@@ -207,11 +260,13 @@ bakeoff main's `cachebench/rack`; medians of 4, min-max in brackets):
   alone cannot close a 0.29 M cycle gap at 4 MiB unless it removes 5-12
   sends per request, and with the whole-run refusal it cannot remove them
   without copying more.
-- Reopen on EC2: BAKEOFF cells at c32, c128 and c512 (1 MiB and 4 MiB), with
-  and without shrink, on 7.3.4 with the registered pool, where refusals were
-  near zero at c32. If the per-send cost there is the inferred 69-80 K
-  cycles and long runs are not refused, c512 would remove about 6.8 sends
-  per request at 4 MiB.
+- On EC2 at 1 MiB, cap 128 brought ringline level with multiring (one run
+  per arm, no floor). A larger default cap is undecided until it is
+  measured with repeats and a floor at 1 MiB and 4 MiB on EC2, and on the
+  rack at 4 MiB after the send-pool admission work in RINGLINE-72, which
+  changes how often a long run is refused.
+- The append-segment send-pool redesign is dropped: transmission location
+  does not separate ringline from multiring (BAKEOFF-24).
 - Code on the branch is experiment-only: both knobs are environment
   variables read by the library, which a PR would replace with a
   `ConfigBuilder` setting or a new default. `MAX_IOVECS` stays the public
@@ -223,7 +278,8 @@ bakeoff main's `cachebench/rack`; medians of 4, min-max in brackets):
   of what it admits. Changing the run size changed which limit bound.
 - Short sends of long runs add `tcp_sendmsg` calls that a count of runs does
   not show; sends per request had to be read from rezolus.
-- Open: the EC2 per-send cost; why IRQ-CPU cycles fall with longer runs.
+- Open: why IRQ-CPU cycles fall with longer runs on the rack; on EC2 they
+  did not fall (0.366 against 0.362 M).
 - On the rack at 4 MiB with 2048 slots, zero-copy runs hold half the pool
   whenever the limit refuses (batch b). Slots stay held until the peer
   acknowledges the bytes, so pool size and acknowledgement time, not the
