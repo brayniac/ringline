@@ -82,11 +82,14 @@ def arm_row(label, exp):
     c = counters(d, t0, t1)
     for k, name in (("tls_send_zc", "zc_runs"), ("zcpool_checked", "zc_checked"), ("zcpool_refused", "zc_refused")):
         row[name] = c.get(k, 0) / rps
+    # Runs sent copying, and runs cut to an admitted prefix (run_shrink).
+    row["copied_runs"] = row["zc_checked"] - row["zc_runs"]
+    row["shrunk"] = row["zc_runs"] - (row["zc_checked"] - row["zc_refused"])
     return row
 
 
 COLS = ["rps", "get_p99", "w_Mcyc", "irq_Mcyc", "w_user_us", "w_system_us", "sends", "enter",
-        "zc_runs", "zc_checked", "zc_refused", "w_GHz"]
+        "zc_runs", "zc_checked", "zc_refused", "copied_runs", "shrunk", "w_GHz"]
 rows = []
 for line in open(sys.argv[2]):
     if not line.strip() or line.startswith("#"):
@@ -108,7 +111,7 @@ cells = {}
 for r in rows:
     cells.setdefault(r["cell"], []).append(r)
 def key(c):
-    m = re.match(r"rl71c(\d+)(b?)-.*-(\d+)$", c)
+    m = re.match(r"rl71b?c(\d+)([bs]?)-.*-(\d+)$", c)
     return (int(m.group(3)), int(m.group(1)), m.group(2)) if m else (0, 0, c)
 for c in sorted(cells, key=key):
     rs = cells[c]
