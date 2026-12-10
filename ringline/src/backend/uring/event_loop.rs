@@ -15955,7 +15955,7 @@ mod tests {
         // which point into pool slots it holds.
         unsafe {
             let msg = &*el.driver.send_slab.msghdr_ptr(slab_idx);
-            let iovs = std::slice::from_raw_parts(msg.msg_iov, msg.msg_iovlen as usize);
+            let iovs = std::slice::from_raw_parts(msg.msg_iov, msg.msg_iovlen);
             let mut out = Vec::new();
             for iov in iovs {
                 out.extend_from_slice(std::slice::from_raw_parts(

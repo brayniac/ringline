@@ -1330,7 +1330,7 @@ mod tests {
                 .allocate_coalesced(0, 0, &iov, &slots, 0, [])
                 .expect("slab room");
             // SAFETY: the entry is in use and owns the msghdr.
-            assert_eq!(unsafe { (*msg).msg_iovlen } as usize, n);
+            assert_eq!(unsafe { (*msg).msg_iovlen }, n);
             assert_eq!(slab.release(idx).as_slice(), slots, "run of {n}");
         }
     }
