@@ -5,8 +5,9 @@
   cycles per request, because `ZeroCopyHeld` refuses a longer run whole more
   often and a refused run goes out copying. At 1 MiB, where almost nothing
   is refused, cap 128 against 32 was +1.7% req/s and -1.6% worker cycles per
-  request. A variant that cuts a refused run to the prefix the limit admits
-  (batch b) was queued and not finished when this entry was written.
+  request. Cutting a refused run to the prefix the limit admits (batch b)
+  did not change this: when the limit refuses, zero-copy runs already hold
+  nearly all of their half of the pool, so there is almost no prefix to send.
 - **Span:** Dec 2026 · RINGLINE-71 · branch `task/ringline-71-*` on aefaab26
   (0.7.0-alpha.267): 43bcce46 (run cap), d674a7f0 (run shrink) · SystemsLab
   context `01a23e97-0c6d-7088-8562-f507969fc5ec` (cachebench arms labelled
@@ -155,7 +156,7 @@ IRQ-CPU cycles per request fell with the cap at 4 MiB (6.63 to 5.50 M) and
 
 GET p99 at 4 MiB halved at c256 and c512 (267-280 ms to 119-125 ms).
 
-## Batch b: cut a refused run to what the limit admits (pending)
+## Batch b: cut a refused run to what the limit admits
 
 d674a7f0 adds `RINGLINE_EXP_RUN_SHRINK=1`: under `ZeroCopyHeld`, a run the
 limit refuses whole is cut to `min(run, 1024 - slots held)` slots and sent
@@ -167,10 +168,35 @@ cycles per send, c512 with shrink against c32 would save 0.15-0.4 M cycles
 per request (1-2.5%), near the 1.3% floor. Cells (4 MiB, 4 reps, bins-rl71b,
 rack-rl71b, `0002-rack-RINGLINE_EXP_RUN_SHRINK.patch`): c32 without shrink
 (the control against batch a), c32s, c128s, c512s; `submitted-rl71b.txt`.
-They were queued behind another task's 32 arms on the same hosts and had not
-run when this entry was written. Analyse with
-`analyze.py <bakeoff>/cachebench/rack submitted-rl71b.txt`; the `shrunk`
-column counts runs cut to a prefix.
+The cells were queued behind another task's 32 arms on the same hosts and ran
+on 2026-12-10, all 16 valid. Results (`cells-b.tsv`, from `analyze.py` with
+bakeoff main's `cachebench/rack`; medians of 4, min-max in brackets):
+
+| cell | req/s | worker Mcyc/req | IRQ Mcyc/req | worker sys µs/req | sends/req | copied runs/req | shrunk runs/req |
+|---|---|---|---|---|---|---|---|
+| c32 (control) | 964.5 [954-971] | 15.18 [15.06-15.34] | 6.45 | 918 | 8.44 | 0.87 | 0 |
+| c32s | 962.5 [943-969] | 15.20 [15.06-15.42] | 6.53 | 990 | 8.40 | 0.92 | 0 |
+| c128s | 913 [912-914] | 16.03 [16.01-16.05] | 5.82 | 1164 | 3.21 | 0.62 | 0 |
+| c512s | 879.5 [876-884] | 16.60 [16.55-16.65] | 5.72 | 1363 | 1.82 | 0.45 | 0.11 |
+
+- The control matches batch a's c32 cells (15.06 and 15.26 M cycles per
+  request; 959.5 and 972.5 req/s): no drift between batches.
+- The prediction is refuted. With shrink, c128 and c512 cost 5.6% and 9.4%
+  more worker cycles per request than c32, against batch a's 5.1% and
+  12.1% without shrink (c128s matches c128 within the spread).
+- Shrink almost never fires. The arms set the zero-copy threshold to 65536
+  bytes (`exp_tls_zc`), so a prefix needs at least 4 slots. At c128 no
+  refused run in 4 reps had a prefix of 4 slots (`shrunk` 0), so every
+  refusal came with zero-copy runs holding more than 1020 of the 1024 slots
+  the limit allows. At c512 0.11 runs per request were cut, against 0.56
+  refused. Under this load the limit's half of the pool is full whenever it
+  refuses: zero-copy holdings, not the length of the run, set how much goes
+  out copying. A longer run only makes each refusal copy more bytes
+  (copied bytes per request: about 0.87 x 32/257 = 11% of the reply at c32,
+  about 0.45 x 1 = 45% at c512s, assuming refused runs at c512 are whole
+  replies).
+- IRQ-CPU cycles per request fall with longer runs here too (6.45 to 5.72 M),
+  less than worker cycles rise.
 
 ## Outcome
 
@@ -197,5 +223,8 @@ column counts runs cut to a prefix.
   of what it admits. Changing the run size changed which limit bound.
 - Short sends of long runs add `tcp_sendmsg` calls that a count of runs does
   not show; sends per request had to be read from rezolus.
-- Open: the EC2 per-send cost; whether shrink keeps the copied share at
-  c32's level (batch b); why IRQ-CPU cycles fall with longer runs.
+- Open: the EC2 per-send cost; why IRQ-CPU cycles fall with longer runs.
+- On the rack at 4 MiB with 2048 slots, zero-copy runs hold half the pool
+  whenever the limit refuses (batch b). Slots stay held until the peer
+  acknowledges the bytes, so pool size and acknowledgement time, not the
+  run cap, decide how much goes out copying.
