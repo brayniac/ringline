@@ -769,6 +769,9 @@ pub(crate) struct Driver {
     /// The most pool slots one coalesced run takes (`submit_coalesced_run`),
     /// at most `MAX_RUN_SLOTS` (RINGLINE-71).
     pub(crate) run_cap: usize,
+    /// `RINGLINE_EXP_RUN_SHRINK=1`: a run `ZeroCopyHeld` refuses is cut to
+    /// the longest prefix it admits (RINGLINE-71 experiment).
+    pub(crate) run_shrink: bool,
     /// The registered buffer that holds the send pool, when TLS zero-copy
     /// runs name it (`ConfigBuilder::tls_send_zc_registered`, RINGLINE-64):
     /// the pool is registered and the probe passed a fixed `SENDMSG_ZC` for
@@ -1388,6 +1391,7 @@ impl Driver {
             tls_send_zc_threshold: config.tls_send_zc_threshold,
             tls_send_zc_pool_limit: config.tls_send_zc_pool_limit,
             run_cap: run_cap_from_env(),
+            run_shrink: std::env::var("RINGLINE_EXP_RUN_SHRINK").as_deref() == Ok("1"),
             tls_zc_fixed_buf,
             forwards_recv_buf: vec![false; config.max_connections as usize],
             forward_recv_held: vec![false; config.max_connections as usize],
@@ -1608,6 +1612,7 @@ impl Driver {
             tls_send_zc_threshold: self.tls_send_zc_threshold,
             tls_send_zc_pool_limit: self.tls_send_zc_pool_limit,
             run_cap: self.run_cap,
+            run_shrink: self.run_shrink,
             tls_zc_fixed_buf: self.tls_zc_fixed_buf,
             connect_deadlines: &mut self.connect_deadlines,
             connect_retries: &mut self.connect_retries,
@@ -2480,6 +2485,7 @@ impl Driver {
                 zc_pool_limit: self.tls_send_zc_pool_limit,
                 zc_fixed_buf: self.tls_zc_fixed_buf,
                 run_cap: self.run_cap,
+                run_shrink: self.run_shrink,
             },
             conn_index,
             generation,
@@ -4123,6 +4129,9 @@ pub(crate) struct RunParts<'a> {
     pub(crate) zc_fixed_buf: Option<u16>,
     /// The most pool slots the run takes (`Driver::run_cap`).
     pub(crate) run_cap: usize,
+    /// Cut a run `ZeroCopyHeld` refuses to the prefix it admits
+    /// (`Driver::run_shrink`).
+    pub(crate) run_shrink: bool,
 }
 
 /// The default `Driver::run_cap`.
@@ -4256,6 +4265,32 @@ pub(crate) fn submit_coalesced_run(
             })
             .count()
     };
+    // Whether the run goes zero-copy, decided before it is built. Under
+    // `ZeroCopyHeld` with `run_shrink` set, a run the limit refuses whole is
+    // cut to the longest prefix it admits, if that prefix still reaches
+    // `zc_min` (RINGLINE-71 experiment), instead of going out copying.
+    let mut n = n;
+    let mut zero_copy = false;
+    if n >= 2 && p.zc_min != 0 {
+        let q = &p.send_queues[ci].queue;
+        let len_of = |i: usize| p.send_copy_pool.current_ptr_remaining(q[i].pool_slot).1;
+        let run_total: u32 = (0..n).map(len_of).sum();
+        if run_total >= p.zc_min {
+            zero_copy = zc_pool_allows(p.zc_pool_limit, p.send_copy_pool, p.send_slab, n);
+            if !zero_copy
+                && p.run_shrink
+                && p.zc_pool_limit == crate::config::TlsSendZcPoolLimit::ZeroCopyHeld
+            {
+                let room =
+                    (p.send_copy_pool.slot_count() / 2).saturating_sub(p.send_slab.zc_slots());
+                let k = room.min(n);
+                if k >= 2 && (0..k).map(len_of).sum::<u32>() >= p.zc_min {
+                    n = k;
+                    zero_copy = true;
+                }
+            }
+        }
+    }
     if n >= 2 {
         let mut total: u32 = 0;
         // The awaited sends the run settles, lifted off the final slots
@@ -4312,9 +4347,6 @@ pub(crate) fn submit_coalesced_run(
                 .flatten()
                 .map(|&(_, id, logical_len, end)| (id, logical_len, end)),
         ) {
-            let zero_copy = p.zc_min != 0
-                && total >= p.zc_min
-                && zc_pool_allows(p.zc_pool_limit, p.send_copy_pool, p.send_slab, n);
             let pushed = if zero_copy {
                 match p.zc_fixed_buf {
                     // Every iovec is a pool slot, inside the pool's buffer, so

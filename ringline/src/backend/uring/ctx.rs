@@ -39,6 +39,8 @@ pub(crate) struct DriverCtx<'a> {
     pub(crate) tls_send_zc_pool_limit: crate::config::TlsSendZcPoolLimit,
     /// See `Driver::run_cap`.
     pub(crate) run_cap: usize,
+    /// See `Driver::run_shrink`.
+    pub(crate) run_shrink: bool,
     /// See `Driver::tls_zc_fixed_buf`.
     pub(crate) tls_zc_fixed_buf: Option<u16>,
     /// The worker's connect deadlines (io_uring only).
@@ -333,6 +335,7 @@ impl<'a> DriverCtx<'a> {
                 zc_pool_limit: self.tls_send_zc_pool_limit,
                 zc_fixed_buf: self.tls_zc_fixed_buf,
                 run_cap: self.run_cap,
+                run_shrink: self.run_shrink,
             },
             conn_index,
             generation,
