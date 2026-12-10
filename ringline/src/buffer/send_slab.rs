@@ -3,6 +3,15 @@ use crate::runtime::send_completion::SendId;
 
 pub(crate) const MAX_IOVECS: usize = 32;
 
+/// The most pool slots one coalesced run takes (`submit_coalesced_run`):
+/// `UIO_MAXIOV`, the most iovecs the kernel accepts in one `sendmsg`. The
+/// runtime cap (`Driver::run_cap`) is at most this.
+pub(crate) const MAX_RUN_SLOTS: usize = 1024;
+
+/// The most awaited sends one coalesced run settles: a run stops before the
+/// slot that would carry one more ([`SendRun`] holds this many).
+pub(crate) const MAX_RUN_SENDS: usize = MAX_IOVECS;
+
 /// Raised from 4 after rig measurement showed the guard-flush batching cap
 /// costing ~17% on guarded-SET pipelines vs the copy path (each flush pays a
 /// syscall + slab entry; deeper batches amortize it). 8 guards need 2*8+1 =
@@ -12,17 +21,21 @@ pub(crate) const MAX_GUARDS: usize = 8;
 
 /// The `SendCopyPool` slots a released slab entry held
 /// ([`InFlightSendSlab::release`]): at most one copy slot of a `send_parts`
-/// entry, or the slots of a coalesced run.
-#[derive(Clone, Copy, Debug)]
+/// entry, or the slots of a coalesced run. A run of up to `MAX_IOVECS` slots
+/// is copied out inline; a longer one moves the entry's slot list out
+/// (`big`), and the entry allocates a new one when it next holds such a run.
+#[derive(Clone, Debug)]
 pub struct PoolSlots {
     slots: [u16; MAX_IOVECS + 1],
     len: u8,
+    big: Vec<u16>,
 }
 
 impl PoolSlots {
     const EMPTY: Self = PoolSlots {
         slots: [u16::MAX; MAX_IOVECS + 1],
         len: 0,
+        big: Vec::new(),
     };
 
     fn push(&mut self, slot: u16) {
@@ -32,17 +45,23 @@ impl PoolSlots {
 
     /// The slots, in the entry's order.
     #[cfg(test)]
-    pub fn as_slice(&self) -> &[u16] {
-        &self.slots[..self.len as usize]
+    pub fn as_slice(&self) -> Vec<u16> {
+        self.clone().into_iter().collect()
     }
 }
 
 impl IntoIterator for PoolSlots {
     type Item = u16;
-    type IntoIter = std::iter::Take<std::array::IntoIter<u16, { MAX_IOVECS + 1 }>>;
+    type IntoIter = std::iter::Chain<
+        std::iter::Take<std::array::IntoIter<u16, { MAX_IOVECS + 1 }>>,
+        std::vec::IntoIter<u16>,
+    >;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.slots.into_iter().take(self.len as usize)
+        self.slots
+            .into_iter()
+            .take(self.len as usize)
+            .chain(self.big)
     }
 }
 
@@ -83,10 +102,13 @@ enum RunKind {
 }
 
 struct InFlightSendEntry {
-    iovecs: [libc::iovec; MAX_IOVECS],
-    iov_count: u8,
+    /// At least `MAX_IOVECS` long, and as long as the longest run the entry
+    /// has held since. Grown only while the entry is free, so the kernel
+    /// never reads a moved buffer.
+    iovecs: Vec<libc::iovec>,
+    iov_count: u16,
     /// Index into iovecs where the next resubmit starts (advances on partial send).
-    iov_start: u8,
+    iov_start: u16,
     msghdr: libc::msghdr,
     /// SendCopyPool slot index. u16::MAX means no pool slot.
     pool_slot: u16,
@@ -95,8 +117,10 @@ struct InFlightSendEntry {
     /// of a copying `sendmsg`, or once the notifications of a `SENDMSG_ZC`
     /// of TLS ciphertext land (`ConfigBuilder::tls_send_zc_threshold`).
     /// Empty for the ZC-guard path (which uses `pool_slot` + `guards`).
-    pool_slots: [u16; MAX_IOVECS],
-    pool_slot_count: u8,
+    /// At least `MAX_IOVECS` long; grown for a longer run, and moved out by
+    /// [`release`](InFlightSendSlab::release) after one.
+    pool_slots: Vec<u16>,
+    pool_slot_count: u16,
     guards: [Option<GuardBox>; MAX_GUARDS],
     guard_count: u8,
     conn_index: u32,
@@ -147,15 +171,12 @@ impl InFlightSendSlab {
         let mut entries = Vec::with_capacity(capacity as usize);
         for _ in 0..capacity {
             entries.push(InFlightSendEntry {
-                iovecs: [libc::iovec {
-                    iov_base: std::ptr::null_mut(),
-                    iov_len: 0,
-                }; MAX_IOVECS],
+                iovecs: vec![EMPTY_IOVEC; MAX_IOVECS],
                 iov_count: 0,
                 iov_start: 0,
                 msghdr: unsafe { std::mem::zeroed() },
                 pool_slot: u16::MAX,
-                pool_slots: [u16::MAX; MAX_IOVECS],
+                pool_slots: vec![u16::MAX; MAX_IOVECS],
                 pool_slot_count: 0,
                 guards: [const { None }; MAX_GUARDS],
                 guard_count: 0,
@@ -215,7 +236,7 @@ impl InFlightSendSlab {
         for (i, iov) in iovecs_slice.iter().enumerate() {
             entry.iovecs[i] = *iov;
         }
-        entry.iov_count = iovecs_slice.len() as u8;
+        entry.iov_count = iovecs_slice.len() as u16;
         entry.iov_start = 0;
         entry.pool_slot = pool_slot;
         entry.pool_slot_count = 0;
@@ -251,7 +272,9 @@ impl InFlightSendSlab {
     /// point into `pool_slots` (one per gathered message). No guards. The pool
     /// slots are released together with the entry
     /// ([`release`](Self::release)).
-    /// `iovecs_slice` and `pool_slots` must be the same length and <= MAX_IOVECS.
+    /// `iovecs_slice` and `pool_slots` must be the same length and at most
+    /// `MAX_RUN_SLOTS`; `sends` at most `MAX_RUN_SENDS`.
+    #[cfg(test)]
     pub fn allocate_coalesced(
         &mut self,
         conn_index: u32,
@@ -261,21 +284,49 @@ impl InFlightSendSlab {
         total_len: u32,
         sends: impl IntoIterator<Item = (SendId, u32, u32)>,
     ) -> Option<(u16, *const libc::msghdr)> {
-        debug_assert!(iovecs_slice.len() <= MAX_IOVECS);
         debug_assert_eq!(iovecs_slice.len(), pool_slots.len());
+        self.allocate_run(
+            conn_index,
+            generation,
+            iovecs_slice.len(),
+            |i| (iovecs_slice[i], pool_slots[i]),
+            total_len,
+            sends,
+        )
+    }
+
+    /// [`allocate_coalesced`](Self::allocate_coalesced) for a run of `n`
+    /// slots, with `fill(i)` giving the iovec and the pool slot of the
+    /// run's `i`th message, written straight into the entry.
+    pub fn allocate_run(
+        &mut self,
+        conn_index: u32,
+        generation: u32,
+        n: usize,
+        mut fill: impl FnMut(usize) -> (libc::iovec, u16),
+        total_len: u32,
+        sends: impl IntoIterator<Item = (SendId, u32, u32)>,
+    ) -> Option<(u16, *const libc::msghdr)> {
+        debug_assert!(n <= MAX_RUN_SLOTS);
         let idx = self.free_list.pop()?;
         let entry = &mut self.entries[idx as usize];
 
-        for (i, iov) in iovecs_slice.iter().enumerate() {
-            entry.iovecs[i] = *iov;
+        // The entry is free, so nothing in the kernel points at its iovecs.
+        if entry.iovecs.len() < n {
+            entry.iovecs.resize(n, EMPTY_IOVEC);
         }
-        entry.iov_count = iovecs_slice.len() as u8;
-        entry.iov_start = 0;
-        entry.pool_slot = u16::MAX;
-        for (i, &slot) in pool_slots.iter().enumerate() {
+        if entry.pool_slots.len() < n {
+            entry.pool_slots.resize(n, u16::MAX);
+        }
+        for i in 0..n {
+            let (iov, slot) = fill(i);
+            entry.iovecs[i] = iov;
             entry.pool_slots[i] = slot;
         }
-        entry.pool_slot_count = pool_slots.len() as u8;
+        entry.iov_count = n as u16;
+        entry.iov_start = 0;
+        entry.pool_slot = u16::MAX;
+        entry.pool_slot_count = n as u16;
         entry.guard_count = 0;
         entry.conn_index = conn_index;
         entry.generation = generation;
@@ -328,7 +379,7 @@ impl InFlightSendSlab {
             }
         }
 
-        entry.iov_start = new_start as u8;
+        entry.iov_start = new_start as u16;
 
         if new_start >= count {
             return None; // Fully sent
@@ -514,8 +565,17 @@ impl InFlightSendSlab {
         if entry.pool_slot != u16::MAX {
             slots.push(entry.pool_slot);
         }
-        for &slot in &entry.pool_slots[..entry.pool_slot_count as usize] {
-            slots.push(slot);
+        let run = entry.pool_slot_count as usize;
+        if run > MAX_IOVECS {
+            // Too many to copy out inline: move the list out. The next long
+            // run allocates a new one.
+            let mut big = std::mem::replace(&mut entry.pool_slots, vec![u16::MAX; MAX_IOVECS]);
+            big.truncate(run);
+            slots.big = big;
+        } else {
+            for &slot in &entry.pool_slots[..run] {
+                slots.push(slot);
+            }
         }
         if let Some((generation, held)) = self.held.get_mut(entry.conn_index as usize)
             && *generation == entry.generation
@@ -1257,6 +1317,24 @@ mod tests {
         }
     }
 
+    /// Releasing a run longer than `MAX_IOVECS` returns every slot, in
+    /// order, and the entry then holds a longer run and a shorter one
+    /// (RINGLINE-71).
+    #[test]
+    fn a_run_longer_than_max_iovecs_releases_every_slot() {
+        let mut slab = InFlightSendSlab::new(1);
+        for n in [100usize, 40, MAX_RUN_SLOTS, 3] {
+            let iov = vec![EMPTY_IOVEC; n];
+            let slots: Vec<u16> = (0..n as u16).collect();
+            let (idx, msg) = slab
+                .allocate_coalesced(0, 0, &iov, &slots, 0, [])
+                .expect("slab room");
+            // SAFETY: the entry is in use and owns the msghdr.
+            assert_eq!(unsafe { (*msg).msg_iovlen } as usize, n);
+            assert_eq!(slab.release(idx).as_slice(), slots, "run of {n}");
+        }
+    }
+
     #[test]
     fn exhaust_slab() {
         let mut slab = InFlightSendSlab::new(1);
@@ -1277,25 +1355,30 @@ mod tests {
     }
 }
 
+const EMPTY_IOVEC: libc::iovec = libc::iovec {
+    iov_base: std::ptr::null_mut(),
+    iov_len: 0,
+};
+
 /// The awaited sends a slab entry settles, in byte order: each with its
 /// success length and the offset in the entry where its bytes end.
 #[derive(Clone, Copy)]
 struct SendRun {
-    sends: [Option<(SendId, u32, u32)>; MAX_IOVECS],
+    sends: [Option<(SendId, u32, u32)>; MAX_RUN_SENDS],
     head: u8,
     count: u8,
 }
 
 impl SendRun {
     const EMPTY: SendRun = SendRun {
-        sends: [None; MAX_IOVECS],
+        sends: [None; MAX_RUN_SENDS],
         head: 0,
         count: 0,
     };
 
     fn push(&mut self, id: SendId, len: u32, end: u32) {
         assert!(
-            (self.count as usize) < MAX_IOVECS,
+            (self.count as usize) < MAX_RUN_SENDS,
             "too many sends in one entry"
         );
         self.sends[self.count as usize] = Some((id, len, end));
