@@ -809,6 +809,13 @@ impl SendCopyPool {
         self.slot_send_id[slot as usize].take()
     }
 
+    /// Whether an awaited send is attached to this slot. For sizing a
+    /// coalesced run (`submit_coalesced_run`); settling still takes the id
+    /// with [`take_send_id`](Self::take_send_id).
+    pub fn has_send_id(&self, slot: u16) -> bool {
+        self.slot_send_id[slot as usize].is_some()
+    }
+
     /// Bytes per slot.
     pub fn slot_size(&self) -> u32 {
         self.slot_size

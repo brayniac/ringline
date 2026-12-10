@@ -15934,6 +15934,155 @@ mod tests {
         assert_eq!(el.driver.send_copy_pool.free_count(), free_before);
     }
 
+    /// A loop like [`tls_zc_test_loop`] with 256 slots, room for runs
+    /// longer than 32 slots.
+    fn tls_long_run_test_loop(threshold: u32, run_cap: usize) -> AsyncEventLoop<NoopHandler> {
+        let mut el = make_test_loop_with_config(
+            test_config_builder()
+                .send_pool(256, 16448)
+                .tls_send_zc_threshold(threshold)
+                .build()
+                .expect("valid config"),
+        );
+        el.driver.run_cap = run_cap;
+        el
+    }
+
+    /// The bytes the msghdr of slab entry `slab_idx` describes now, in
+    /// order: what its next (re)submission sends.
+    fn slab_msghdr_bytes(el: &AsyncEventLoop<NoopHandler>, slab_idx: u16) -> (usize, Vec<u8>) {
+        // SAFETY: the entry is in use; its msghdr points at its own iovecs,
+        // which point into pool slots it holds.
+        unsafe {
+            let msg = &*el.driver.send_slab.msghdr_ptr(slab_idx);
+            let iovs = std::slice::from_raw_parts(msg.msg_iov, msg.msg_iovlen as usize);
+            let mut out = Vec::new();
+            for iov in iovs {
+                out.extend_from_slice(std::slice::from_raw_parts(
+                    iov.iov_base as *const u8,
+                    iov.iov_len,
+                ));
+            }
+            (iovs.len(), out)
+        }
+    }
+
+    /// One TLS send of 40 records, with the run cap at 64, goes out as one
+    /// `SENDMSG_ZC` over all 40 slots, in record order (RINGLINE-71).
+    #[test]
+    fn a_tls_send_of_more_than_32_records_goes_out_as_one_run() {
+        const RECORDS: usize = 40;
+        let mut el = tls_long_run_test_loop(1, 64);
+        let (conn_index, token, mut peer) = tls_zc_conn(&mut el);
+        let free_before = el.driver.send_copy_pool.free_count();
+        let id = admit_tls_send(&mut el, token, b'L', RECORDS * 16384);
+        let pushed = UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data);
+        assert_eq!(pushed.tag(), Some(OpTag::SendMsgZc));
+        assert!(
+            el.driver.send_queues[conn_index as usize].queue.is_empty(),
+            "every record is in the run"
+        );
+        let slab_idx = pushed.payload() as u16;
+        assert_eq!(free_before - el.driver.send_copy_pool.free_count(), RECORDS);
+        let total = el.driver.send_slab.total_len(slab_idx);
+        let (iovs, wire) = slab_msghdr_bytes(&el, slab_idx);
+        assert_eq!(iovs, RECORDS);
+        assert_eq!(wire.len(), total as usize);
+        assert_eq!(
+            peer.decrypt(&wire).as_deref(),
+            Ok(&vec![b'L'; RECORDS * 16384][..]),
+            "the run's records decrypt in order"
+        );
+        el.test_dispatch_cqe(pushed.raw(), total as i32, ZC_F_MORE);
+        el.drain_settled_sends();
+        assert_eq!(
+            el.executor.take_send_result(id).unwrap().unwrap(),
+            (RECORDS * 16384) as u32
+        );
+        el.test_dispatch_cqe(pushed.raw(), 0, ZC_F_NOTIF);
+        assert!(!el.driver.send_slab.in_use(slab_idx));
+        assert_eq!(el.driver.send_copy_pool.free_count(), free_before);
+    }
+
+    /// A run of 40 slots that the kernel sends short, part way through its
+    /// 36th slot, settles the send whose bytes all went, resends exactly the
+    /// rest, settles the other once that goes, and releases all 40 slots
+    /// after both notifications (RINGLINE-71).
+    #[test]
+    fn a_short_send_of_a_run_longer_than_32_slots_resends_the_rest_and_settles_each_send() {
+        let mut el = tls_long_run_test_loop(1, 64);
+        let (conn_index, token, mut peer) = tls_zc_conn(&mut el);
+        let free_before = el.driver.send_copy_pool.free_count();
+        el.driver.send_queues[conn_index as usize].in_flight = true;
+        let first = admit_tls_send(&mut el, token, b'a', 20 * 16384);
+        let second = admit_tls_send(&mut el, token, b'b', 20 * 16384);
+        assert_eq!(el.driver.send_queues[conn_index as usize].queue.len(), 40);
+        assert!(el.driver.submit_next_queued(conn_index));
+        let pushed = UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data);
+        assert_eq!(pushed.tag(), Some(OpTag::SendMsgZc));
+        assert!(el.driver.send_queues[conn_index as usize].queue.is_empty());
+        let slab_idx = pushed.payload() as u16;
+        let total = el.driver.send_slab.total_len(slab_idx);
+        let (_, wire) = slab_msghdr_bytes(&el, slab_idx);
+        let short = slab_entry_bytes(&el, slab_idx, 35).len() + 100;
+
+        el.test_dispatch_cqe(pushed.raw(), short as i32, ZC_F_MORE);
+        el.drain_settled_sends();
+        assert_eq!(
+            el.executor.take_send_result(first).unwrap().unwrap(),
+            20 * 16384
+        );
+        assert!(el.executor.take_send_result(second).is_none());
+        assert_waits_on_poll(&el, conn_index, false);
+        let (iovs, rest) = slab_msghdr_bytes(&el, slab_idx);
+        assert_eq!(iovs, 5, "the 36th slot's rest and the four after it");
+        assert_eq!(rest, wire[short..], "exactly the unsent bytes");
+        el.test_dispatch_cqe(pollout_ud(&el, conn_index), libc::POLLOUT as i32, 0);
+        assert!(matches!(
+            last_pushed_op(&el),
+            crate::backend::uring::sqe::Op::SendMsgZc { .. }
+        ));
+        el.test_dispatch_cqe(pushed.raw(), total as i32 - short as i32, ZC_F_MORE);
+        el.drain_settled_sends();
+        assert_eq!(
+            el.executor.take_send_result(second).unwrap().unwrap(),
+            20 * 16384
+        );
+        let mut plain = vec![b'a'; 20 * 16384];
+        plain.extend_from_slice(&[b'b'; 20 * 16384]);
+        assert_eq!(peer.decrypt(&wire).as_deref(), Ok(&plain[..]));
+        el.test_dispatch_cqe(pushed.raw(), 0, ZC_F_NOTIF);
+        assert!(el.driver.send_slab.in_use(slab_idx));
+        el.test_dispatch_cqe(pushed.raw(), 0, ZC_F_NOTIF);
+        assert!(!el.driver.send_slab.in_use(slab_idx));
+        assert_eq!(el.driver.send_copy_pool.free_count(), free_before);
+    }
+
+    /// A run stops before the slot that carries its 33rd awaited send, so a
+    /// queue of 40 one-record sends goes out as 32 and then 8, whatever the
+    /// run cap (the slab entry holds 32 send ids).
+    #[test]
+    fn a_run_takes_at_most_32_awaited_sends() {
+        let mut el = tls_long_run_test_loop(0, 64);
+        let (conn_index, token, _peer) = tls_zc_conn(&mut el);
+        el.driver.send_queues[conn_index as usize].in_flight = true;
+        let ids: Vec<SendId> = (0..40)
+            .map(|_| admit_tls_send(&mut el, token, b's', 100))
+            .collect();
+        assert_eq!(el.driver.send_queues[conn_index as usize].queue.len(), 40);
+        assert!(el.driver.submit_next_queued(conn_index));
+        assert_eq!(el.driver.send_queues[conn_index as usize].queue.len(), 8);
+        let pushed = UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data);
+        let slab_idx = pushed.payload() as u16;
+        let total = el.driver.send_slab.total_len(slab_idx);
+        el.test_dispatch_cqe(pushed.raw(), total as i32, 0);
+        el.drain_settled_sends();
+        for id in &ids[..32] {
+            assert_eq!(el.executor.take_send_result(*id).unwrap().unwrap(), 100);
+        }
+        assert!(el.executor.take_send_result(ids[32]).is_none());
+    }
+
     /// A zero-copy run whose completions outlive the connection (closed and
     /// its slot reused) releases its entry and every slot once the
     /// notification lands, and touches nothing of the new occupant.
