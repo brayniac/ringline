@@ -766,6 +766,9 @@ pub(crate) struct Driver {
     /// What limits the pool slots zero-copy runs hold.
     /// `ConfigBuilder::tls_send_zc_pool_limit` (RINGLINE-65).
     pub(crate) tls_send_zc_pool_limit: crate::config::TlsSendZcPoolLimit,
+    /// The most pool slots one coalesced run takes (`submit_coalesced_run`),
+    /// at most `MAX_RUN_SLOTS` (RINGLINE-71).
+    pub(crate) run_cap: usize,
     /// The registered buffer that holds the send pool, when TLS zero-copy
     /// runs name it (`ConfigBuilder::tls_send_zc_registered`, RINGLINE-64):
     /// the pool is registered and the probe passed a fixed `SENDMSG_ZC` for
@@ -1384,6 +1387,7 @@ impl Driver {
             zero_copy_hold_cap: config.zero_copy_hold_cap,
             tls_send_zc_threshold: config.tls_send_zc_threshold,
             tls_send_zc_pool_limit: config.tls_send_zc_pool_limit,
+            run_cap: run_cap_from_env(),
             tls_zc_fixed_buf,
             forwards_recv_buf: vec![false; config.max_connections as usize],
             forward_recv_held: vec![false; config.max_connections as usize],
@@ -1603,6 +1607,7 @@ impl Driver {
             zero_copy_hold_cap: self.zero_copy_hold_cap,
             tls_send_zc_threshold: self.tls_send_zc_threshold,
             tls_send_zc_pool_limit: self.tls_send_zc_pool_limit,
+            run_cap: self.run_cap,
             tls_zc_fixed_buf: self.tls_zc_fixed_buf,
             connect_deadlines: &mut self.connect_deadlines,
             connect_retries: &mut self.connect_retries,
@@ -2474,6 +2479,7 @@ impl Driver {
                 zc_min,
                 zc_pool_limit: self.tls_send_zc_pool_limit,
                 zc_fixed_buf: self.tls_zc_fixed_buf,
+                run_cap: self.run_cap,
             },
             conn_index,
             generation,
@@ -4124,6 +4130,25 @@ pub(crate) struct RunParts<'a> {
     /// The registered buffer holding the send pool, which a zero-copy run
     /// names (`Driver::tls_zc_fixed_buf`); `None` sends it from plain iovecs.
     pub(crate) zc_fixed_buf: Option<u16>,
+    /// The most pool slots the run takes (`Driver::run_cap`).
+    pub(crate) run_cap: usize,
+}
+
+/// The default `Driver::run_cap`.
+pub(crate) const DEFAULT_RUN_CAP: usize = 32;
+
+/// `Driver::run_cap`: `RINGLINE_EXP_RUN_CAP` when set to a number from 2 to
+/// `MAX_RUN_SLOTS`, otherwise [`DEFAULT_RUN_CAP`]. Experiment-only
+/// (RINGLINE-71); read once per worker.
+fn run_cap_from_env() -> usize {
+    use crate::buffer::send_slab::MAX_RUN_SLOTS;
+    match std::env::var("RINGLINE_EXP_RUN_CAP")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        Some(n) if (2..=MAX_RUN_SLOTS).contains(&n) => n,
+        _ => DEFAULT_RUN_CAP,
+    }
 }
 
 /// Whether a connection's peer is a Unix-domain socket. The one test every
@@ -4206,7 +4231,7 @@ pub(crate) fn submit_coalesced_run(
     conn_index: u32,
     generation: u32,
 ) -> Option<bool> {
-    use crate::buffer::send_slab::MAX_IOVECS;
+    use crate::buffer::send_slab::{MAX_RUN_SENDS, MAX_RUN_SLOTS};
 
     let ci = conn_index as usize;
     // Coalesce a run of consecutive copy sends (pool_slot set, no ZC
@@ -4217,43 +4242,45 @@ pub(crate) fn submit_coalesced_run(
     // and recv-buffer forwards are not coalescable and fall through to the
     // single-submit path below. A run can span several logical sends: the
     // slab entry records each one's id and where its bytes end, and the
-    // completion settles each with its own result.
+    // completion settles each with its own result. A run takes at most
+    // `run_cap` slots, and stops before the slot that would carry its
+    // `MAX_RUN_SENDS + 1`th awaited send.
     let coalescable =
         |b: &crate::handler::BuiltSend| b.pool_slot != u16::MAX && b.slab_idx == u16::MAX;
-    let n = p.send_queues[ci]
-        .queue
-        .iter()
-        .take(MAX_IOVECS)
-        .take_while(|b| coalescable(b))
-        .count();
+    let cap = p.run_cap.clamp(2, MAX_RUN_SLOTS);
+    let n = {
+        let mut ids = 0;
+        p.send_queues[ci]
+            .queue
+            .iter()
+            .take(cap)
+            .take_while(|b| {
+                if !coalescable(b) {
+                    return false;
+                }
+                if p.send_copy_pool.has_send_id(b.pool_slot) {
+                    ids += 1;
+                }
+                ids <= MAX_RUN_SENDS
+            })
+            .count()
+    };
     if n >= 2 {
-        let mut pool_slots = [u16::MAX; MAX_IOVECS];
-        {
-            let q = &p.send_queues[ci].queue;
-            for (i, slot) in pool_slots.iter_mut().enumerate().take(n) {
-                *slot = q[i].pool_slot;
-            }
-        }
-        let mut iovecs = [libc::iovec {
-            iov_base: std::ptr::null_mut(),
-            iov_len: 0,
-        }; MAX_IOVECS];
         let mut total: u32 = 0;
         // The awaited sends the run settles, lifted off the final slots
         // that carry them (see below), each with where its bytes end in
         // the run, and the slot each came from.
-        let mut sends = [None; MAX_IOVECS];
+        let mut sends = [None; MAX_RUN_SENDS];
         let mut send_count = 0;
-        for i in 0..n {
-            let (ptr, len) = p.send_copy_pool.current_ptr_remaining(pool_slots[i]);
-            iovecs[i] = libc::iovec {
-                iov_base: ptr as *mut libc::c_void,
-                iov_len: len as usize,
-            };
-            total += len;
-            if let Some((id, logical_len)) = p.send_copy_pool.take_send_id(pool_slots[i]) {
-                sends[send_count] = Some((pool_slots[i], id, logical_len, total));
-                send_count += 1;
+        {
+            let q = &p.send_queues[ci].queue;
+            for b in q.iter().take(n) {
+                let (_, len) = p.send_copy_pool.current_ptr_remaining(b.pool_slot);
+                total += len;
+                if let Some((id, logical_len)) = p.send_copy_pool.take_send_id(b.pool_slot) {
+                    sends[send_count] = Some((b.pool_slot, id, logical_len, total));
+                    send_count += 1;
+                }
             }
         }
         // Put every lifted id back on its slot, for the paths that leave
@@ -4274,11 +4301,20 @@ pub(crate) fn submit_coalesced_run(
         //
         // Only commit to coalescing if the slab has room; otherwise fall
         // through to single-submit (nothing popped yet).
-        if let Some((slab_idx, msg_ptr)) = p.send_slab.allocate_coalesced(
+        let (q, pool) = (&p.send_queues[ci].queue, &*p.send_copy_pool);
+        if let Some((slab_idx, msg_ptr)) = p.send_slab.allocate_run(
             conn_index,
             generation,
-            &iovecs[..n],
-            &pool_slots[..n],
+            n,
+            |i| {
+                let slot = q[i].pool_slot;
+                let (ptr, len) = pool.current_ptr_remaining(slot);
+                let iov = libc::iovec {
+                    iov_base: ptr as *mut libc::c_void,
+                    iov_len: len as usize,
+                };
+                (iov, slot)
+            },
             total,
             sends[..send_count]
                 .iter()
