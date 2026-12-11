@@ -19,6 +19,7 @@ fn main() {
     // Cargo passes a `--cfg` set in RUSTFLAGS to the build script as a
     // `CARGO_CFG_*` variable, as it does the target's cfgs.
     let uring_backend = std::env::var_os("CARGO_CFG_RINGLINE_URING_BACKEND").is_some();
+    let io_uring = target_os == "linux" && !force_mio && kernel_version_sufficient();
     // `tls_direct`: the driver seals TLS records into ring2's lent send
     // buffer (`tls-direct-seal` on Hermit with `ringkern-backend`).
     if target_os == "hermit"
@@ -26,14 +27,14 @@ fn main() {
         && std::env::var_os("CARGO_FEATURE_RINGKERN_BACKEND").is_some()
     {
         println!("cargo:rustc-cfg=tls_direct");
-    } else if std::env::var_os("CARGO_FEATURE_TLS_DIRECT_SEAL").is_some() && !uring_backend {
-        // `tls_direct_host`: the same feature in every other build except
-        // `ringline_uring_backend`. Only the portable driver's unit tests
-        // read it: they compile the direct path against a test lender in
-        // `MioBackend` (`test_lender::TestLender`). It changes nothing else.
+    } else if std::env::var_os("CARGO_FEATURE_TLS_DIRECT_SEAL").is_some() && !io_uring {
+        // `tls_direct_host`: the same feature where the portable driver runs
+        // on mio. Only the library's unit tests read it: they compile the
+        // direct path against a test lender in `MioBackend`
+        // (`test_lender::TestLender`).
         println!("cargo:rustc-cfg=tls_direct_host");
     }
-    if target_os == "linux" && !force_mio && kernel_version_sufficient() {
+    if io_uring {
         if uring_backend {
             println!("cargo:rustc-cfg=uring_engine_only");
         } else {
