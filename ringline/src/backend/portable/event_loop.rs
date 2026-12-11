@@ -6351,7 +6351,7 @@ mod tests {
             seen
         }
 
-        /// One pass of the run loop's I/O and task steps: submit and wait
+        /// One pass of the run loop's submit, wait and task steps: submit and wait
         /// (`wait_for_io`), deliver the settled sends, and poll the woken tasks.
         fn turn(el: &mut AsyncEventLoop<NoopHandler>, timeout: Duration) {
             el.wait_for_io(Some(timeout)).expect("wait_for_io");

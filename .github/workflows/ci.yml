@@ -42,7 +42,6 @@ jobs:
       # only a selection that excludes it builds the feature-off configuration.
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --workspace --exclude ringline-bench --all-targets -- -D warnings
-      - run: cargo clippy --locked -p ringline --all-targets --features tls-direct-seal -- -D warnings
 
   clippy-mio:
     name: Clippy (mio)
@@ -55,6 +54,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked --all-targets --features force-mio -- -D warnings
       - run: cargo clippy --locked --workspace --exclude ringline-bench --all-targets --features force-mio -- -D warnings
+      - run: cargo clippy --locked -p ringline --all-targets --features force-mio,tls-direct-seal -- -D warnings
 
   clippy-tls-buffered:
     name: Clippy (tls-buffered)
