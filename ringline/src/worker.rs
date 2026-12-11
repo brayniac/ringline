@@ -1912,6 +1912,19 @@ impl RinglineBuilder {
             )));
         }
 
+        // RINGLINE-76: SQPOLL from RINGLINE_EXP_SQPOLL(_CPUS).
+        #[cfg(has_io_uring)]
+        {
+            let (on, list) = crate::backend::uring::engine::exp::sqpoll();
+            if on {
+                self.config.sqpoll = true;
+                if let Some(list) = list {
+                    self.config.sqpoll_cpu = Some(crate::config::SqpollCpus::List(list));
+                }
+                eprintln!("exp_sqpoll on cpus={:?}", self.config.sqpoll_cpu);
+            }
+        }
+
         // Each worker's SQPOLL thread CPU (#834). A `sqpoll_cpus` list can be
         // checked against the worker count only now that it is known.
         let sq_thread_cpus = if self.config.sqpoll {

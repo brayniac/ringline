@@ -557,6 +557,25 @@ impl Engine for UringEngine {
         let ring = build(config.sq_thread_cpu, config.sq_entries, config.cq_entries)
             .map_err(|e| ring_setup_error(e, config.sq_thread_cpu, config, unpinned))?;
 
+        // RINGLINE-76: io-wq affinity from RINGLINE_EXP_IOWQ_CPUS.
+        if let Some(cpus) = &super::exp::get().iowq_cpus {
+            // SAFETY: cpu_set_t is plain data; zeroed is the empty set.
+            let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            for &c in cpus {
+                // SAFETY: CPU_SET on a valid set.
+                unsafe { libc::CPU_SET(c, &mut set) };
+            }
+            ring.submitter().register_iowq_aff(&set).map_err(|e| {
+                Error::RingSetup(format!("RINGLINE_EXP_IOWQ_CPUS {cpus:?} refused: {e}"))
+            })?;
+        }
+        if config.sqpoll || super::exp::get().send_async_min.is_some() {
+            eprintln!(
+                "exp_ring sqpoll={} sq_thread_cpu={:?} defer_taskrun={} single_issuer=true",
+                config.sqpoll, config.sq_thread_cpu, !config.sqpoll
+            );
+        }
+
         // Applies to the io-wq of the thread that issues requests: the
         // calling thread, which is why the ring is set up on its worker's
         // thread, or the SQ thread under SQPOLL. A zero slot leaves that limit
@@ -1220,9 +1239,24 @@ impl Sqe {
             }
             _ => self.encode64().into(),
         };
-        match self.link {
+        let e = match self.link {
             Link::None => e,
             Link::Hard => e.flags(Flags::IO_HARDLINK),
+        };
+        // RINGLINE-76: IOSQE_ASYNC on large sends, when switched on.
+        let bytes = match self.op {
+            Op::Send { len, .. } | Op::SendZcFixed { len, .. } => Some(u64::from(len)),
+            Op::SendMsg { msg, .. }
+            | Op::SendMsgZc { msg, .. }
+            | Op::SendMsgZcFixed { msg, .. } => {
+                // SAFETY: a pushed send's msghdr is valid (Domain Invariant 1).
+                Some(unsafe { super::exp::msg_bytes(msg) })
+            }
+            _ => None,
+        };
+        match bytes {
+            Some(b) if super::exp::flag_send(b) => e.flags(Flags::ASYNC),
+            _ => e,
         }
     }
 
