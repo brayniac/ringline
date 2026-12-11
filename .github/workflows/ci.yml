@@ -106,6 +106,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked -p ringline --all-targets --features tls-direct-seal -- -D warnings
 
   msrv:
     name: MSRV
@@ -317,6 +318,9 @@ jobs:
       - run: cargo nextest run --locked --workspace --profile ci --features force-mio
       - run: cargo test --locked --workspace --doc --features force-mio
       - run: cargo nextest run --locked -p ringline --profile ci --features force-mio
+      # The tls-direct-seal driver path, which outside Hermit compiles only in
+      # the library's unit tests (against `MioBackend`'s test lender).
+      - run: cargo nextest run --locked -p ringline --lib --profile ci --features force-mio,tls-direct-seal
       # No other step runs tests with the optional compression codecs; MSRV and
       # Doc only build them (--all-features).
       - run: cargo nextest run --locked -p ringline-http -p ringline-grpc --profile ci --features ringline-http/compression,ringline-grpc/compression,ringline-http/force-mio

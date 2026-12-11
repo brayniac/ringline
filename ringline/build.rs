@@ -27,10 +27,10 @@ fn main() {
     {
         println!("cargo:rustc-cfg=tls_direct");
     } else if std::env::var_os("CARGO_FEATURE_TLS_DIRECT_SEAL").is_some() && !uring_backend {
-        // `tls_direct_host`: the same feature where the portable driver runs
-        // on mio. The library's unit tests then compile the direct path
-        // against a test lender in `MioBackend` (`mio::TestLender`); other
-        // builds do not.
+        // `tls_direct_host`: the same feature in every other build except
+        // `ringline_uring_backend`. Only the portable driver's unit tests
+        // read it: they compile the direct path against a test lender in
+        // `MioBackend` (`test_lender::TestLender`). It changes nothing else.
         println!("cargo:rustc-cfg=tls_direct_host");
     }
     if target_os == "linux" && !force_mio && kernel_version_sufficient() {

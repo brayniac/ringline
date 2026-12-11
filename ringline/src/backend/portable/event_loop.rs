@@ -6401,8 +6401,9 @@ mod tests {
         /// reserve and one commit (a record straddles the boundary, the rest goes
         /// into piece 1), and the client decrypts all of it in order.
         ///
-        /// Red if piece 1 is not used (`seal_once` lending `len1` as 0): the send
-        /// then takes more reserves and commits of at most piece 0's length.
+        /// Red if piece 1 is not used (`seal_once` lending `len1` as 0): the first
+        /// commit then holds only piece 0's bytes, and the send takes a second
+        /// reserve.
         #[test]
         fn a_queued_tls_send_is_sealed_across_both_pieces_of_one_reservation() {
             let config = test_config();
@@ -6599,6 +6600,45 @@ mod tests {
             turn_until(&mut el, "the gate resolves", |_| gate.get().is_some());
             assert_eq!(gate.take(), Some(Err(io::ErrorKind::BrokenPipe)));
             assert_eq!(sent.take(), Some(Ok(100)));
+        }
+
+        /// The test lender's held `Writable` is cancelled by its descriptor's
+        /// `Close`, ahead of the `Close`, as the backend cancels a descriptor's
+        /// other operations.
+        ///
+        /// Red with the lender's `Close` cancellation in `MioBackend::submit`
+        /// removed.
+        #[test]
+        fn a_close_cancels_a_held_writable() {
+            let config = test_config();
+            let (mut el, _wake) = test_loop(&config);
+            let (conn_index, _client) = attach_backend_conn_with(&mut el.driver, false);
+            let fd = el.driver.backend_conns[conn_index as usize]
+                .fd
+                .expect("a stream on the backend");
+            let backend = &mut el.driver.backend;
+            backend.lender.hold_writables = true;
+            // SAFETY: neither operation names memory.
+            unsafe {
+                backend
+                    .submit(Op::Writable { fd, min: 1 }, 1)
+                    .expect("Writable");
+                assert_eq!(backend.lender.held.len(), 1);
+                backend
+                    .submit(Op::Close { fd, reset: false }, 2)
+                    .expect("Close");
+            }
+            assert!(backend.lender.held.is_empty(), "the Close took it");
+            let mut done = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while done.len() < 2 {
+                assert!(Instant::now() < deadline, "completions: {done:?}");
+                backend
+                    .wait(&mut done, Some(Duration::from_millis(10)))
+                    .expect("wait");
+            }
+            let seen: Vec<(u64, i32)> = done.iter().map(|c| (c.user_data, c.result)).collect();
+            assert_eq!(seen, [(1, -libc::ECANCELED), (2, 0)]);
         }
 
         /// A send sealed in the pass before the backend's wait settles with no

@@ -41,6 +41,11 @@ struct Open {
     piece1: Box<[u8]>,
 }
 
+/// The lender. It does not model a full send buffer: a reserve lends what
+/// the script or `default_room` says, whatever the socket has free, and a
+/// commit waits up to 5 s for the socket to take its bytes. A test whose
+/// TLS send is larger than the loopback buffers must read the client
+/// before the send, or script the room.
 pub(crate) struct TestLender {
     /// What the next reserves return, in order.
     pub(crate) script: VecDeque<Reserve>,
@@ -57,8 +62,8 @@ pub(crate) struct TestLender {
     /// Keep each `Writable` submitted on a stream in `held` instead of
     /// running it.
     pub(crate) hold_writables: bool,
-    /// Held `Writable`s: user data and minimum.
-    pub(crate) held: Vec<(u64, u32)>,
+    /// Held `Writable`s: user data, minimum and the descriptor's slot.
+    pub(crate) held: Vec<(u64, u32, u32)>,
     /// The timeout of every `wait`, in order. Mio's readiness events can
     /// end a wait early, so a test reads the timeout the driver asked for.
     pub(crate) waits: Vec<Option<Duration>>,
@@ -143,8 +148,7 @@ impl TestLender {
 
 /// Write all of `bytes` to the non-blocking socket `raw`, waiting for room
 /// for up to 5 s: the peer must be reading. A socket error (the peer reset
-/// the connection) fails the commit, as ring2's commit fails on a socket
-/// that can no longer send.
+/// the connection) fails the commit.
 fn write_all(raw: RawFd, mut bytes: &[u8]) -> io::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !bytes.is_empty() {

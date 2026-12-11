@@ -1380,7 +1380,7 @@ impl MioBackend {
 
     /// Complete every held `Writable` with success, in the next `wait`.
     pub(crate) fn release_writables(&mut self) {
-        for (user_data, _) in std::mem::take(&mut self.lender.held) {
+        for (user_data, _, _) in std::mem::take(&mut self.lender.held) {
             self.complete(user_data, 0);
         }
     }
@@ -1551,9 +1551,22 @@ impl CompletionBackend for MioBackend {
             && self.lender.hold_writables
             && matches!(s.sock, Some(Sock::Stream(_)))
         {
-            self.lender.held.push((user_data, min));
+            self.lender.held.push((user_data, min, slot as u32));
             return Ok(());
         }
+        // A `Close` cancels the descriptor's held `Writable`s first, as it
+        // cancels its other operations.
+        #[cfg(all(test, tls_direct_host))]
+        if let Op::Close { .. } = op {
+            let (mine, rest) = std::mem::take(&mut self.lender.held)
+                .into_iter()
+                .partition(|&(_, _, held_slot)| held_slot == slot as u32);
+            self.lender.held = rest;
+            for (held_ud, _, _) in mine {
+                self.complete(held_ud, -libc::ECANCELED);
+            }
+        }
+        #[cfg(all(test, tls_direct_host))]
         let s = &mut self.slots[slot];
         let stream = matches!(s.sock, Some(Sock::Stream(_)));
         let datagram = matches!(s.sock, Some(Sock::Datagram(..)));
@@ -1716,7 +1729,7 @@ impl CompletionBackend for MioBackend {
             closes.extend(s.close.take().map(|(ud, _)| ud));
         }
         #[cfg(all(test, tls_direct_host))]
-        cancelled.extend(self.lender.held.drain(..).map(|(ud, _)| ud));
+        cancelled.extend(self.lender.held.drain(..).map(|(ud, _, _)| ud));
         for ud in cancelled.into_iter().chain(closes) {
             self.complete(ud, -libc::ECANCELED);
         }
