@@ -22,6 +22,7 @@ pub(crate) mod driver;
 pub(crate) mod engine;
 #[cfg(has_io_uring)]
 pub(crate) mod event_loop;
+pub(crate) mod exp;
 #[cfg(has_io_uring)]
 pub(crate) mod fixed_send;
 // With `uring_engine_only`, only the kernel floor and memlock check.

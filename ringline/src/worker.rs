@@ -1915,7 +1915,7 @@ impl RinglineBuilder {
         // RINGLINE-76: SQPOLL from RINGLINE_EXP_SQPOLL(_CPUS).
         #[cfg(has_io_uring)]
         {
-            let (on, list) = crate::backend::uring::engine::exp::sqpoll();
+            let (on, list) = crate::backend::uring::exp::sqpoll();
             if on {
                 self.config.sqpoll = true;
                 if let Some(list) = list {

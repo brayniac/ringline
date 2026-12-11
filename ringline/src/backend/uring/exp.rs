@@ -8,6 +8,7 @@
 //!   ring (`IORING_REGISTER_IOWQ_AFF`).
 //! - `RINGLINE_EXP_SQPOLL=1`, `RINGLINE_EXP_SQPOLL_CPUS=a,b,..`: read by
 //!   `worker.rs` at launch ([`sqpoll`]).
+#![allow(dead_code)]
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -78,10 +79,7 @@ pub(crate) static FLAGGED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Whether a send of `bytes` gets `IOSQE_ASYNC`, counting it when the switch
 /// is on.
 #[inline]
-pub(crate) fn flag_send(bytes: u64) -> bool {
-    let Some(min) = get().send_async_min else {
-        return false;
-    };
+pub(crate) fn flag_send(min: u64, bytes: u64) -> bool {
     SEND_SQES.fetch_add(1, Relaxed);
     SEND_BYTES.fetch_add(bytes, Relaxed);
     if bytes >= min {
@@ -121,7 +119,9 @@ pub(crate) unsafe fn msg_bytes(msg: *const libc::msghdr) -> u64 {
         if m.msg_iov.is_null() {
             return 0;
         }
-        std::slice::from_raw_parts(m.msg_iov, m.msg_iovlen as usize)
+        #[allow(clippy::unnecessary_cast)]
+        let len = m.msg_iovlen as usize;
+        std::slice::from_raw_parts(m.msg_iov, len)
             .iter()
             .map(|v| v.iov_len as u64)
             .sum()
