@@ -42,6 +42,7 @@ jobs:
       # only a selection that excludes it builds the feature-off configuration.
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --workspace --exclude ringline-bench --all-targets -- -D warnings
+      - run: cargo clippy --locked -p ringline --all-targets --features tls-direct-seal -- -D warnings
 
   clippy-mio:
     name: Clippy (mio)
