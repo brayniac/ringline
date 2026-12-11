@@ -26,6 +26,12 @@ fn main() {
         && std::env::var_os("CARGO_FEATURE_RINGKERN_BACKEND").is_some()
     {
         println!("cargo:rustc-cfg=tls_direct");
+    } else if std::env::var_os("CARGO_FEATURE_TLS_DIRECT_SEAL").is_some() && !uring_backend {
+        // `tls_direct_host`: the same feature where the portable driver runs
+        // on mio. The library's unit tests then compile the direct path
+        // against a test lender in `MioBackend` (`mio::TestLender`); other
+        // builds do not.
+        println!("cargo:rustc-cfg=tls_direct_host");
     }
     if target_os == "linux" && !force_mio && kernel_version_sufficient() {
         if uring_backend {

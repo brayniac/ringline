@@ -521,7 +521,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         self.driver.submit_dirty_sends();
         // A send sealed into the send buffer settles here with no completion
         // to end the wait, so the wait must not block before its task runs.
-        #[cfg(tls_direct)]
+        #[cfg(any(tls_direct, all(test, tls_direct_host)))]
         let timeout = if self.handle_direct_events() || !self.driver.settled_sends.is_empty() {
             Some(Duration::ZERO)
         } else {
@@ -1575,7 +1575,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// `writable` future of a connection whose queue it emptied, and fail a
     /// connection whose reserve failed as a failed `Send` fails it. Returns
     /// whether there was anything.
-    #[cfg(tls_direct)]
+    #[cfg(any(tls_direct, all(test, tls_direct_host)))]
     fn handle_direct_events(&mut self) -> bool {
         let mut events = std::mem::take(&mut self.driver.direct_events);
         let any = !events.is_empty();

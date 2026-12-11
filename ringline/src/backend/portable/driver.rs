@@ -284,7 +284,7 @@ pub(crate) struct BackendConn {
     pub(crate) read_closed_armed: bool,
     /// The socket's send buffer size, read once for the direct TLS path
     /// (`tls::direct::need`); 0 until then.
-    #[cfg(tls_direct)]
+    #[cfg(any(tls_direct, all(test, tls_direct_host)))]
     pub(crate) send_capacity: usize,
     /// A TLS connection's `ReadClosed` completed: the peer's FIN or reset
     /// has arrived. Its `Recv` is then armed after each completion, with no
@@ -397,7 +397,7 @@ pub(crate) struct PendingSend {
     /// socket's send buffer when it reaches the head of the queue
     /// (`Driver::submit_direct`); `data` is empty. No entry behind it is
     /// sealed before it, since rustls numbers records in seal order.
-    #[cfg(tls_direct)]
+    #[cfg(any(tls_direct, all(test, tls_direct_host)))]
     pub(crate) plain: Option<Box<crate::tls::direct::TlsPlain>>,
 }
 
@@ -410,14 +410,14 @@ impl PendingSend {
             send_id: None,
             permit: None,
             waited_for_room: false,
-            #[cfg(tls_direct)]
+            #[cfg(any(tls_direct, all(test, tls_direct_host)))]
             plain: None,
         }
     }
 
     /// A TLS send to seal at the head of the queue, settling `send_id` once
     /// all of it is sealed and committed.
-    #[cfg(tls_direct)]
+    #[cfg(any(tls_direct, all(test, tls_direct_host)))]
     pub(crate) fn tls_plain(
         plain: crate::tls::direct::TlsPlain,
         send_id: Option<(SendId, u32)>,
@@ -442,7 +442,7 @@ impl PendingSend {
             send_id: Some((id, len)),
             permit: None,
             waited_for_room: false,
-            #[cfg(tls_direct)]
+            #[cfg(any(tls_direct, all(test, tls_direct_host)))]
             plain: None,
         }
     }
@@ -460,7 +460,7 @@ impl PendingSend {
             send_id: Some((id, len)),
             permit: Some(permit),
             waited_for_room: false,
-            #[cfg(tls_direct)]
+            #[cfg(any(tls_direct, all(test, tls_direct_host)))]
             plain: None,
         }
     }
@@ -468,13 +468,13 @@ impl PendingSend {
 
 /// The worker's backend lending one socket's send buffer
 /// (`RingkernBackend::send_reserve`, `send_commit`).
-#[cfg(tls_direct)]
+#[cfg(any(tls_direct, all(test, tls_direct_host)))]
 pub(crate) struct BackendLender<'a> {
     pub(crate) backend: &'a mut PortableBackend,
     pub(crate) fd: BackendFd,
 }
 
-#[cfg(tls_direct)]
+#[cfg(any(tls_direct, all(test, tls_direct_host)))]
 impl crate::tls::direct::Lender for BackendLender<'_> {
     fn reserve(&mut self, min: usize) -> io::Result<crate::tls::direct::Lent> {
         self.backend.send_reserve(self.fd, min)
@@ -839,7 +839,7 @@ pub(crate) struct Driver {
     /// connection whose queue it emptied (`None`; no `Send` completion
     /// follows to wake a `writable` future), or one whose reserve failed
     /// (`Some`, failed as a `Send` that failed).
-    #[cfg(tls_direct)]
+    #[cfg(any(tls_direct, all(test, tls_direct_host)))]
     pub(crate) direct_events: Vec<(u32, Option<io::Error>)>,
     /// Set whenever a copy-pool permit goes back to the pool, so the event
     /// loop can call `Executor::wake_send_capacity` once per iteration
@@ -1502,7 +1502,7 @@ impl Driver {
             forward_hold_cap: config.forward_hold_cap,
             settled_sends: VecDeque::new(),
             room_waited_sends: Vec::new(),
-            #[cfg(tls_direct)]
+            #[cfg(any(tls_direct, all(test, tls_direct_host)))]
             direct_events: Vec::new(),
             capacity_released: false,
             track_room_waits: config.send_admission_order.lets_pass(),
@@ -2340,7 +2340,7 @@ impl Driver {
         self.backend_conns[idx].close_notify_queued = true;
         // Behind an entry not yet sealed, the alert is encoded when it
         // reaches the head of the queue, after that entry's records.
-        #[cfg(tls_direct)]
+        #[cfg(any(tls_direct, all(test, tls_direct_host)))]
         if self.queued_sends[idx].iter().any(|e| e.plain.is_some()) {
             self.queue_send(
                 idx,
@@ -2633,7 +2633,7 @@ impl Driver {
             return;
         }
 
-        #[cfg(tls_direct)]
+        #[cfg(any(tls_direct, all(test, tls_direct_host)))]
         if self.queued_sends[idx]
             .front()
             .is_some_and(|e| e.plain.is_some())
@@ -2653,7 +2653,7 @@ impl Driver {
                 break;
             }
             // Not yet sealed: it goes after this operation completes.
-            #[cfg(tls_direct)]
+            #[cfg(any(tls_direct, all(test, tls_direct_host)))]
             if front.plain.is_some() {
                 break;
             }
@@ -2760,7 +2760,7 @@ impl Driver {
     /// the queue, or a failed reserve, is left on `direct_events`. An error
     /// after a reserve fails the connection's sends and closes it, under the
     /// rule `DriverCtx::send_inner` states for a failed seal.
-    #[cfg(tls_direct)]
+    #[cfg(any(tls_direct, all(test, tls_direct_host)))]
     fn submit_direct(&mut self, conn_index: u32, fd: BackendFd) {
         use crate::tls::direct::{SealError, Step, TlsPlain};
         let idx = conn_index as usize;
