@@ -489,12 +489,16 @@ pub struct TlsTable {
     /// allocated.
     #[cfg_attr(has_io_uring, allow(dead_code))]
     write_buf: Vec<u8>,
-    /// Ciphertext buffers of the portable driver's completed sends, kept at
+    /// Buffers of the portable driver's completed sends (ciphertext, and
+    /// on a worker with TLS also plaintext and handshake sends), kept at
     /// the length they were last written to, so that `encrypt_to_vec` can
     /// reuse their initialized bytes without zero-filling them again
     /// (`backend_mio::encrypt_for_send_mio`, `Driver::settle_entries`).
     #[cfg_attr(has_io_uring, allow(dead_code))]
     cipher_pool: Vec<Vec<u8>>,
+    /// The sum of `cipher_pool`'s capacities.
+    #[cfg_attr(has_io_uring, allow(dead_code))]
+    cipher_pool_bytes: usize,
     /// Free buffers for direct receives on the buffered engine, which reads
     /// ciphertext from a slice rather than receiving into its own buffer.
     /// One is taken per receive in flight and returned on its completion.
@@ -507,6 +511,8 @@ impl TlsTable {
     const CIPHER_POOL_MAX: usize = 64;
     /// The largest buffer [`TlsTable::recycle_cipher`] keeps.
     const CIPHER_POOL_MAX_CAPACITY: usize = 4 << 20;
+    /// The most bytes of capacity the pool holds at once.
+    const CIPHER_POOL_MAX_BYTES: usize = 32 << 20;
 
     /// Keep `buf`, a completed send's bytes, for a later
     /// `encrypt_for_send_mio`. Its length is kept: those bytes are
@@ -516,7 +522,9 @@ impl TlsTable {
         if buf.capacity() > 0
             && buf.capacity() <= Self::CIPHER_POOL_MAX_CAPACITY
             && self.cipher_pool.len() < Self::CIPHER_POOL_MAX
+            && self.cipher_pool_bytes + buf.capacity() <= Self::CIPHER_POOL_MAX_BYTES
         {
+            self.cipher_pool_bytes += buf.capacity();
             self.cipher_pool.push(buf);
         }
     }
@@ -525,7 +533,9 @@ impl TlsTable {
     /// bytes are initialized.
     #[cfg_attr(has_io_uring, allow(dead_code))]
     pub(crate) fn take_cipher(&mut self) -> Vec<u8> {
-        self.cipher_pool.pop().unwrap_or_default()
+        let buf = self.cipher_pool.pop().unwrap_or_default();
+        self.cipher_pool_bytes -= buf.capacity();
+        buf
     }
     /// Create a table with capacity for `max_connections`, able to serve a
     /// different server config per listener.
@@ -557,6 +567,7 @@ impl TlsTable {
             client_config,
             write_buf: Vec::new(),
             cipher_pool: Vec::new(),
+            cipher_pool_bytes: 0,
             #[cfg(feature = "tls-buffered")]
             recv_buffers: Vec::new(),
         }

@@ -16,7 +16,11 @@ use crate::buffer::fixed::RegionId;
 /// guard is stored where it stays until it is dropped, and does not move the
 /// guard, call it again, or give out `&mut` access to it until then. A guard
 /// whose bytes are inside the guard value itself is therefore sent from where
-/// the runtime stores it.
+/// the runtime stores it. With the `tls-direct-seal` feature on Ringkern, a
+/// TLS 1.3 batch on the portable driver is the exception: the runtime keeps
+/// the guard until its bytes are sealed, may move it before then, and calls
+/// `as_bytes` at each seal, reading the bytes from wherever the guard is at
+/// that call.
 ///
 /// `as_bytes` must return the same bytes on every call. The runtime may call
 /// it more than once for one send, and the protocol clients encode the length

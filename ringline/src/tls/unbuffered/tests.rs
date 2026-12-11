@@ -1793,6 +1793,33 @@ mod direct {
     /// after the failed `encrypt` is sealed anyway and spills, and the next
     /// seal works (leaving `WriteTraffic` after a failed `encrypt` would make
     /// the next `process` return the answer as `EncodeTlsData`).
+    /// Piece 0 too short for a record (10 bytes) and piece 1 too short for
+    /// a straddle (500 bytes), with a 100-byte send whose `need` (about 186
+    /// bytes) the 510 free bytes meet: the record spills rather than the
+    /// send waiting for room that is already free.
+    #[test]
+    fn a_short_piece_0_with_room_free_spills_instead_of_waiting() {
+        let (mut server, mut client) = conn_pair();
+        let mut accs = AccumulatorTable::new_with_max(4, 64 * 1024, 4 << 20);
+        handshake(&mut server, &mut client, &mut accs);
+        let cap = 64 * 1024;
+        let mut fake = Fake::new(cap);
+        fake.filler(cap - 10);
+        fake.discard(500);
+        let data: Vec<u8> = (0..100u8).collect();
+        let mut plain = TlsPlain::data(vec![PlainPart::Owned(data.clone())]);
+        let step = seal_queued(&mut server, &mut plain, &mut fake, cap).expect("seal");
+        let Step::Spill(wire) = step else {
+            panic!("expected a spill");
+        };
+        assert_eq!(fake.len, cap - 10 - 500, "nothing committed");
+        assert!(matches!(
+            seal_queued(&mut server, &mut plain, &mut fake, cap).expect("rest"),
+            Step::Done
+        ));
+        assert_eq!(decrypt_at(&mut client, &wire).expect("decrypt"), data);
+    }
+
     #[test]
     fn a_key_update_with_no_room_for_a_straddle_spills() {
         let (mut server, mut client) = conn_pair();

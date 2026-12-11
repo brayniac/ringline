@@ -375,7 +375,7 @@ pub(crate) struct RingkernBackend<S: Ring2Sys> {
 /// submission queue. The caller makes sure no `Send`, `SendV`,
 /// `ShutdownWrite` or `Connect` of its own is queued or in flight on the
 /// descriptor, since this backend holds submissions until the next enter and
-/// the kernel's `EBUSY` sees only those it has.
+/// the kernel returns `EBUSY` only for operations already submitted to it.
 #[cfg(feature = "tls-direct-seal")]
 impl<S: Ring2Sys> RingkernBackend<S> {
     fn socket_raw(&self, fd: RingkernFd) -> io::Result<RawFd> {

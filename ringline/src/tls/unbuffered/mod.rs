@@ -1126,9 +1126,9 @@ impl LentJob<'_, '_> {
                         break;
                     }
                     Err(EncryptError::InsufficientSize(e)) => {
-                        // Queued records ride in front of the data: shrink
-                        // the data by what they take, so the record still
-                        // ends at the end of `dst`.
+                        // rustls writes queued records before the data:
+                        // shrink the data by what they take, so the record
+                        // still ends at the end of `dst`.
                         let over = e.required_size.saturating_sub(room);
                         if over == 0 || over >= p {
                             return Ok(true);
@@ -1182,10 +1182,14 @@ impl LentJob<'_, '_> {
             // Piece 0 must end exactly before piece 1 is used (the commit
             // queues piece 0 to its last byte first): one small record
             // across the boundary. Without room for it in piece 1, the tail
-            // of piece 0 stays free, unless an `encrypt` failed, in which
-            // case the record is sealed anyway and spills.
+            // of piece 0 stays free when records were sealed before it.
+            // When an `encrypt` failed, or nothing was sealed (piece 0 is
+            // too short for a record and piece 1 too short for the
+            // straddle, while the free space still meets the minimum), the
+            // record is sealed anyway and spills; otherwise the caller
+            // would wait for room that is already free.
             let fits = self.p1.len() >= STRADDLE_PLAINTEXT + 64 + QUEUED_RECORD_ROOM;
-            if !fits && !stuck {
+            if !fits && !stuck && self.pos0 > 0 {
                 return Ok(());
             }
             let (tmp, n) = self.seal_small(enc)?;
