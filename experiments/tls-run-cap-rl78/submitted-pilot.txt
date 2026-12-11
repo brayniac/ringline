@@ -1,0 +1,3 @@
+# 2 arms
+0 pilot-rl78c32s2048-debian-13-7.4-rc-huge-ringline-tls-memory-4194304 01a26649-66b4-71ca-bfcc-8f34e6bb2435
+1 pilot-rl78c32s2048-debian-13-7.3-mainline-base-ringline-tls-memory-4194304 01a26649-6736-71a1-5580-c6d881b76b6c
