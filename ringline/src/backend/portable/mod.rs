@@ -23,6 +23,10 @@ pub(crate) mod ringkern;
 // on in the `ringline_uring_backend` build (`uring_engine_only`).
 #[cfg(uring_engine_only)]
 pub(crate) mod uring;
+// The send-buffer lender `MioBackend` offers the direct TLS path in the
+// library's unit tests.
+#[cfg(all(test, tls_direct_host))]
+pub(crate) mod test_lender;
 pub(crate) mod wake;
 // Ringkern's completion ring, which `MioBackend` runs block-device file
 // operations in.

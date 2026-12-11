@@ -371,6 +371,10 @@ pub(crate) struct MioBackend {
     /// backstop last ran. The walk re-checks each one, so an entry for a
     /// slot that has since completed or closed is dropped there.
     backstop_list: Vec<u32>,
+    /// The send buffer the direct TLS path seals into in the unit tests
+    /// (`send_reserve`, `send_commit`).
+    #[cfg(all(test, tls_direct_host))]
+    pub(crate) lender: super::test_lender::TestLender,
 }
 
 pub(super) fn errno() -> i32 {
@@ -1342,6 +1346,46 @@ impl MioBackend {
     }
 }
 
+/// The direct TLS path's lender in the unit tests (`test_lender`), with
+/// `RingkernBackend`'s signatures.
+#[cfg(all(test, tls_direct_host))]
+impl MioBackend {
+    fn stream_raw(&self, fd: MioFd) -> io::Result<RawFd> {
+        match self
+            .live_slot(fd)
+            .and_then(|slot| self.slots[slot].sock.as_ref())
+        {
+            Some(sock @ Sock::Stream(_)) => Ok(sock.raw()),
+            _ => Err(io::Error::from(io::ErrorKind::NotConnected)),
+        }
+    }
+
+    pub(crate) fn send_reserve(
+        &mut self,
+        fd: MioFd,
+        min: usize,
+    ) -> io::Result<crate::tls::direct::Lent> {
+        let raw = self.stream_raw(fd)?;
+        self.lender.reserve(raw, min)
+    }
+
+    pub(crate) fn send_commit(&mut self, fd: MioFd, token: u64, n: usize) -> io::Result<usize> {
+        self.stream_raw(fd)?;
+        self.lender.commit(token, n)
+    }
+
+    pub(crate) fn send_capacity(&self, _fd: MioFd) -> usize {
+        self.lender.capacity
+    }
+
+    /// Complete every held `Writable` with success, in the next `wait`.
+    pub(crate) fn release_writables(&mut self) {
+        for (user_data, _, _) in std::mem::take(&mut self.lender.held) {
+            self.complete(user_data, 0);
+        }
+    }
+}
+
 impl MioBackend {
     /// Read and clear the pending error (`SO_ERROR`) of the socket `fd`.
     pub(crate) fn take_socket_error(&self, fd: MioFd) -> io::Result<Option<io::Error>> {
@@ -1412,6 +1456,8 @@ impl CompletionBackend for MioBackend {
             iov_scratch: Vec::new(),
             send_backstop_at: None,
             backstop_list: Vec::new(),
+            #[cfg(all(test, tls_direct_host))]
+            lender: Default::default(),
         })
     }
 
@@ -1499,6 +1545,29 @@ impl CompletionBackend for MioBackend {
             self.complete(user_data, -libc::EBADF);
             return Ok(());
         }
+        // Held until the test releases it (`release_writables`).
+        #[cfg(all(test, tls_direct_host))]
+        if let Op::Writable { min, .. } = op
+            && self.lender.hold_writables
+            && matches!(s.sock, Some(Sock::Stream(_)))
+        {
+            self.lender.held.push((user_data, min, slot as u32));
+            return Ok(());
+        }
+        // A `Close` cancels the descriptor's held `Writable`s first, as it
+        // cancels its other operations.
+        #[cfg(all(test, tls_direct_host))]
+        if let Op::Close { .. } = op {
+            let (mine, rest) = std::mem::take(&mut self.lender.held)
+                .into_iter()
+                .partition(|&(_, _, held_slot)| held_slot == slot as u32);
+            self.lender.held = rest;
+            for (held_ud, _, _) in mine {
+                self.complete(held_ud, -libc::ECANCELED);
+            }
+        }
+        #[cfg(all(test, tls_direct_host))]
+        let s = &mut self.slots[slot];
         let stream = matches!(s.sock, Some(Sock::Stream(_)));
         let datagram = matches!(s.sock, Some(Sock::Datagram(..)));
         let mut total = 0;
@@ -1590,6 +1659,8 @@ impl CompletionBackend for MioBackend {
     /// every pass still polls on every other one.
     fn wait(&mut self, out: &mut Vec<Completion>, timeout: Option<Duration>) -> io::Result<()> {
         debug_assert!(!self.drained, "wait after drain (contract 8)");
+        #[cfg(all(test, tls_direct_host))]
+        self.lender.waits.push(timeout);
         self.advance_dirty();
         if !self.ready.is_empty() && !self.skipped_poll {
             self.skipped_poll = true;
@@ -1657,6 +1728,8 @@ impl CompletionBackend for MioBackend {
             );
             closes.extend(s.close.take().map(|(ud, _)| ud));
         }
+        #[cfg(all(test, tls_direct_host))]
+        cancelled.extend(self.lender.held.drain(..).map(|(ud, _, _)| ud));
         for ud in cancelled.into_iter().chain(closes) {
             self.complete(ud, -libc::ECANCELED);
         }

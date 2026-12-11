@@ -521,7 +521,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         self.driver.submit_dirty_sends();
         // A send sealed into the send buffer settles here with no completion
         // to end the wait, so the wait must not block before its task runs.
-        #[cfg(tls_direct)]
+        #[cfg(any(tls_direct, all(test, tls_direct_host)))]
         let timeout = if self.handle_direct_events() || !self.driver.settled_sends.is_empty() {
             Some(Duration::ZERO)
         } else {
@@ -1575,7 +1575,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// `writable` future of a connection whose queue it emptied, and fail a
     /// connection whose reserve failed as a failed `Send` fails it. Returns
     /// whether there was anything.
-    #[cfg(tls_direct)]
+    #[cfg(any(tls_direct, all(test, tls_direct_host)))]
     fn handle_direct_events(&mut self) -> bool {
         let mut events = std::mem::take(&mut self.driver.direct_events);
         let any = !events.is_empty();
@@ -6284,5 +6284,406 @@ mod tests {
         config.tick_timeout_us = 250_000;
         let (mut el, _wake) = test_loop(&config);
         assert_eq!(el.compute_poll_timeout(), Some(Duration::from_millis(250)));
+    }
+
+    // The direct TLS path (`tls-direct-seal`) through the event loop, on the
+    // test lender in `MioBackend` (`test_lender`): sends queued unsealed by
+    // `send_parts().build`, sealed by `Driver::submit_direct` in
+    // `wait_for_io`'s send pass, and what that pass leaves for
+    // `AsyncEventLoop::handle_direct_events`. Committed records are written to
+    // the socket, so the client decrypts what the peer would receive.
+    #[cfg(tls_direct_host)]
+    mod direct_seal {
+        use super::*;
+        use crate::backend::portable::test_lender::{Commit, Reserve};
+
+        /// What a send task resolved with: the length, or the error's kind and
+        /// errno.
+        type SendSeen =
+            std::rc::Rc<std::cell::Cell<Option<Result<u32, (io::ErrorKind, Option<i32>)>>>>;
+
+        /// An established TLS 1.3 connection on the direct path, its client socket
+        /// and the client's TLS end.
+        fn direct_conn(
+            el: &mut AsyncEventLoop<NoopHandler>,
+        ) -> (ConnCtx, std::net::TcpStream, crate::tls::TlsConn) {
+            let (conn_index, client) = attach_backend_conn_with(&mut el.driver, true);
+            let TlsPeer::Unbuffered(peer) = install_handshaked_tls(el, conn_index);
+            let tls = el.driver.tls_table.as_ref().expect("a TLS table");
+            assert!(
+                crate::tls::direct::eligible(tls.get(conn_index).expect("the TLS state")),
+                "the connection takes the direct path"
+            );
+            let ctx = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
+            (ctx, client, peer)
+        }
+
+        /// Spawn a task that sends `data` with `send_parts().build`, which queues it
+        /// unsealed on a direct connection, and awaits its completion. The task is
+        /// polled once, so the send is queued on return.
+        fn send_task(
+            el: &mut AsyncEventLoop<NoopHandler>,
+            ctx: ConnCtx,
+            data: Vec<u8>,
+        ) -> SendSeen {
+            let seen: SendSeen = std::rc::Rc::new(std::cell::Cell::new(None));
+            let record = seen.clone();
+            let idx = el
+                .executor
+                .standalone_slab
+                .spawn(Box::pin(async move {
+                    let result = match ctx.send_parts().build(|b| b.copy(&data).submit()) {
+                        Ok(completion) => completion.await,
+                        Err(e) => Err(e),
+                    };
+                    record.set(Some(result.map_err(|e| (e.kind(), e.raw_os_error()))));
+                }))
+                .expect("a free standalone slot");
+            el.executor.ready_queue.push_back(idx | STANDALONE_BIT);
+            el.poll_ready_tasks();
+            let idx = ctx.conn_index as usize;
+            assert!(
+                el.driver.queued_sends[idx]
+                    .back()
+                    .is_some_and(|e| e.plain.is_some()),
+                "the send is queued unsealed"
+            );
+            seen
+        }
+
+        /// One pass of the run loop's submit, wait and task steps: submit and wait
+        /// (`wait_for_io`), deliver the settled sends, and poll the woken tasks.
+        fn turn(el: &mut AsyncEventLoop<NoopHandler>, timeout: Duration) {
+            el.wait_for_io(Some(timeout)).expect("wait_for_io");
+            el.deliver_settled_sends();
+            el.executor.collect_wakeups();
+            el.poll_ready_tasks();
+            el.drain_send_completions();
+        }
+
+        /// Turn the loop until `done`, for at most 2 s.
+        fn turn_until(
+            el: &mut AsyncEventLoop<NoopHandler>,
+            what: &str,
+            done: impl Fn(&AsyncEventLoop<NoopHandler>) -> bool,
+        ) {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !done(el) {
+                assert!(Instant::now() < deadline, "{what}: not within 2 s");
+                turn(el, Duration::from_millis(10));
+            }
+        }
+
+        /// Every byte the client has received so far.
+        fn received(client: &mut std::net::TcpStream) -> Vec<u8> {
+            client.set_nonblocking(true).expect("nonblocking client");
+            // Loopback delivers a write at once; the pause covers a scheduler delay.
+            std::thread::sleep(Duration::from_millis(20));
+            let mut wire = Vec::new();
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                match client.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => wire.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("client read: {e}"),
+                }
+            }
+            client.set_nonblocking(false).expect("blocking client");
+            wire
+        }
+
+        fn pattern(n: usize) -> Vec<u8> {
+            (0..n).map(|i| (i % 251) as u8).collect()
+        }
+
+        /// A reservation in two pieces: the queued send is sealed into both in one
+        /// reserve and one commit (a record straddles the boundary, the rest goes
+        /// into piece 1), and the client decrypts all of it in order.
+        ///
+        /// Red if piece 1 is not used (`seal_once` lending `len1` as 0): the first
+        /// commit then holds only piece 0's bytes, and the send takes a second
+        /// reserve.
+        #[test]
+        fn a_queued_tls_send_is_sealed_across_both_pieces_of_one_reservation() {
+            let config = test_config();
+            let (mut el, _wake) = test_loop(&config);
+            let (ctx, mut client, mut peer) = direct_conn(&mut el);
+            let data = pattern(20_000);
+            el.driver
+                .backend
+                .lender
+                .script
+                .push_back(Reserve::Lend(3000, 60_000));
+            let seen = send_task(&mut el, ctx, data.clone());
+            turn_until(&mut el, "the send settles", |_| seen.get().is_some());
+            assert_eq!(seen.take(), Some(Ok(20_000)));
+            let lender = &el.driver.backend.lender;
+            assert_eq!(
+                lender.reserves.len(),
+                1,
+                "one reserve: {:?}",
+                lender.reserves
+            );
+            assert_eq!(lender.commits.len(), 1, "one commit: {:?}", lender.commits);
+            let Commit { len0, len1, n } = lender.commits[0];
+            assert_eq!((len0, len1), (3000, 60_000));
+            assert!(n > len0, "the commit of {n} reaches piece 1");
+            let wire = received(&mut client);
+            assert_eq!(wire.len(), n, "the committed bytes and nothing else");
+            let plain =
+                crate::tls::unbuffered::tests::decrypt_at(&mut peer, &wire).expect("decrypt");
+            assert_eq!(plain, data);
+        }
+
+        /// Piece 0 too short for a record (10 bytes) and piece 1 too short for a
+        /// straddle (500), with the 510 bytes free meeting a 100-byte send's
+        /// minimum: the record spills and goes out as a plain `Send`, and the send
+        /// settles with no `Writable`. Waiting there would wait for room already
+        /// free; the held `Writable` would never complete.
+        ///
+        /// Red with `LentJob::run`'s `self.pos0 > 0` condition removed (the spill
+        /// only after a failed `encrypt`).
+        #[test]
+        fn a_short_piece_0_with_room_free_spills_instead_of_waiting() {
+            let config = test_config();
+            let (mut el, _wake) = test_loop(&config);
+            let (ctx, mut client, mut peer) = direct_conn(&mut el);
+            el.driver.backend.lender.hold_writables = true;
+            el.driver
+                .backend
+                .lender
+                .script
+                .push_back(Reserve::Lend(10, 500));
+            let data = pattern(100);
+            let seen = send_task(&mut el, ctx, data.clone());
+            turn_until(&mut el, "the send settles", |_| seen.get().is_some());
+            assert_eq!(seen.take(), Some(Ok(100)));
+            let lender = &el.driver.backend.lender;
+            assert!(lender.held.is_empty(), "waited for room: {:?}", lender.held);
+            assert_eq!(
+                lender.commits,
+                [Commit {
+                    len0: 10,
+                    len1: 500,
+                    n: 0
+                }]
+            );
+            let wire = received(&mut client);
+            let plain =
+                crate::tls::unbuffered::tests::decrypt_at(&mut peer, &wire).expect("decrypt");
+            assert_eq!(plain, data);
+        }
+
+        /// A failed reserve takes the send-error path: the queued send and the one
+        /// behind it fail with the reserve's error, and the reader gets it too, as
+        /// after a `Send` that failed with `EPIPE`.
+        ///
+        /// Red if `handle_direct_events` drops the error (the sends never settle).
+        #[test]
+        fn a_failed_reserve_fails_the_sends_and_the_reader_with_its_error() {
+            let config = test_config();
+            let (mut el, _wake) = test_loop(&config);
+            let (ctx, _client, _peer) = direct_conn(&mut el);
+            let idx = ctx.conn_index as usize;
+            let generation = ctx.generation;
+            el.driver
+                .backend
+                .lender
+                .script
+                .push_back(Reserve::Fail(libc::EPIPE));
+            let first = send_task(&mut el, ctx, pattern(100));
+            let second = send_task(&mut el, ctx, pattern(100));
+            turn_until(&mut el, "both sends settle", |_| {
+                first.get().is_some() && second.get().is_some()
+            });
+            let epipe = Err((io::ErrorKind::BrokenPipe, Some(libc::EPIPE)));
+            assert_eq!(first.take(), Some(epipe));
+            assert_eq!(second.take(), Some(epipe));
+            assert_eq!(el.driver.backend.lender.reserves.len(), 1);
+            assert!(el.driver.backend.lender.commits.is_empty());
+            match &el.executor.recv_errors[idx] {
+                Some((g, e)) => {
+                    assert_eq!(*g, generation);
+                    assert_eq!(e.raw_os_error(), Some(libc::EPIPE), "{e}");
+                }
+                None => panic!("the reader was not given the error"),
+            }
+        }
+
+        /// A failed reserve on a TLS connection whose read half ended behind
+        /// plaintext no task has read keeps that plaintext readable: the send fails
+        /// with the reserve's error, the write half shuts, and the connection stays
+        /// open (`abort_connection`). Closing there dropped the plaintext.
+        ///
+        /// Red with `submit_direct` closing the connection on a failed reserve, as
+        /// it does on a failed seal.
+        #[test]
+        #[cfg_attr(
+            all(mio_unsupported_force_poll_poll, not(uring_engine_only)),
+            ignore = "mio's poll selector has no ReadClosed, so nothing reads to the end with no reader"
+        )]
+        fn a_failed_reserve_behind_unread_plaintext_keeps_it_readable() {
+            let config = test_config();
+            let (mut el, _wake) = test_loop(&config);
+            let (ctx, mut client, mut peer) = direct_conn(&mut el);
+            let conn_index = ctx.conn_index;
+            // The record, then the close_notify, in seal order.
+            let mut wire = Vec::new();
+            crate::tls::unbuffered::encrypt_to_vec(&mut peer, b"ping", &mut wire).expect("encrypt");
+            crate::tls::unbuffered::queue_close_notify(&mut peer, &mut wire).expect("close_notify");
+            std::io::Write::write_all(&mut client, &wire).expect("send the record and alert");
+            client
+                .shutdown(std::net::Shutdown::Write)
+                .expect("peer half-close");
+            pump_until(&mut el, |el| {
+                el.driver
+                    .connections
+                    .get(conn_index)
+                    .is_some_and(|c| c.recv_finished())
+            });
+            assert_eq!(el.driver.accumulators.data(conn_index), b"ping");
+
+            el.driver
+                .backend
+                .lender
+                .script
+                .push_back(Reserve::Fail(libc::EPIPE));
+            let seen = send_task(&mut el, ctx, pattern(100));
+            turn_until(&mut el, "the send settles", |_| seen.get().is_some());
+            assert_eq!(
+                seen.take(),
+                Some(Err((io::ErrorKind::BrokenPipe, Some(libc::EPIPE))))
+            );
+            let cs = el
+                .driver
+                .connections
+                .get(conn_index)
+                .expect("the slot is held");
+            assert_eq!(cs.write, crate::connection::WriteHalf::Shutdown);
+            assert!(cs.failed_after_eof);
+            assert_half_open(&el, conn_index, false);
+            assert_eq!(el.driver.accumulators.data(conn_index), b"ping");
+        }
+
+        /// A `writable` future waiting behind a queued send whose `shutdown_write`
+        /// came after it: the pass that seals the send submits the `ShutdownWrite`
+        /// too, whose completion wakes nothing, so `handle_direct_events` wakes the
+        /// future, which then reports the shut write half.
+        ///
+        /// Red with the wake made only when no send-side operation is outstanding
+        /// (`None if !self.driver.sends_outstanding(..)`).
+        #[test]
+        fn a_writable_future_wakes_when_a_shutdown_follows_the_sealed_send() {
+            let config = test_config();
+            let (mut el, _wake) = test_loop(&config);
+            let (ctx, _client, _peer) = direct_conn(&mut el);
+            let idx = ctx.conn_index as usize;
+            let sent = send_task(&mut el, ctx, pattern(100));
+            let (gate, _task) = gate_task(&mut el, ctx);
+            assert!(
+                gate.get().is_none(),
+                "the gate waits behind the queued send"
+            );
+            in_poll(&mut el, || ctx.shutdown_write());
+            let cs = el.driver.connections.get(ctx.conn_index).expect("held");
+            assert_eq!(cs.write, crate::connection::WriteHalf::ShutdownPending);
+
+            turn(&mut el, Duration::ZERO);
+            let cs = el.driver.connections.get(ctx.conn_index).expect("held");
+            assert_eq!(
+                cs.write,
+                crate::connection::WriteHalf::Shutdown,
+                "the pass that sealed the send submitted the ShutdownWrite"
+            );
+            assert!(el.driver.queued_sends[idx].is_empty());
+            turn_until(&mut el, "the gate resolves", |_| gate.get().is_some());
+            assert_eq!(gate.take(), Some(Err(io::ErrorKind::BrokenPipe)));
+            assert_eq!(sent.take(), Some(Ok(100)));
+        }
+
+        /// The test lender's held `Writable` is cancelled by its descriptor's
+        /// `Close`, ahead of the `Close`, as the backend cancels a descriptor's
+        /// other operations.
+        ///
+        /// Red with the lender's `Close` cancellation in `MioBackend::submit`
+        /// removed.
+        #[test]
+        fn a_close_cancels_a_held_writable() {
+            let config = test_config();
+            let (mut el, _wake) = test_loop(&config);
+            let (conn_index, _client) = attach_backend_conn_with(&mut el.driver, false);
+            let fd = el.driver.backend_conns[conn_index as usize]
+                .fd
+                .expect("a stream on the backend");
+            let backend = &mut el.driver.backend;
+            backend.lender.hold_writables = true;
+            // SAFETY: neither operation names memory.
+            unsafe {
+                backend
+                    .submit(Op::Writable { fd, min: 1 }, 1)
+                    .expect("Writable");
+                assert_eq!(backend.lender.held.len(), 1);
+                backend
+                    .submit(Op::Close { fd, reset: false }, 2)
+                    .expect("Close");
+            }
+            assert!(backend.lender.held.is_empty(), "the Close took it");
+            let mut done = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while done.len() < 2 {
+                assert!(Instant::now() < deadline, "completions: {done:?}");
+                backend
+                    .wait(&mut done, Some(Duration::from_millis(10)))
+                    .expect("wait");
+            }
+            let seen: Vec<(u64, i32)> = done.iter().map(|c| (c.user_data, c.result)).collect();
+            assert_eq!(seen, [(1, -libc::ECANCELED), (2, 0)]);
+        }
+
+        /// A send sealed in the pass before the backend's wait settles with no
+        /// completion to end the wait: with the next send waiting for room on a
+        /// held `Writable`, the wait is asked for no time, so the settled send's
+        /// task runs at once. (Mio's readiness events can end a wait early, so
+        /// the test reads the timeout the wait was given.)
+        ///
+        /// Red with `wait_for_io` keeping the caller's timeout while settled
+        /// sends are undelivered.
+        #[test]
+        fn a_send_settled_in_the_seal_pass_does_not_wait_for_another_event() {
+            let config = test_config();
+            let (mut el, _wake) = test_loop(&config);
+            let (ctx, mut client, mut peer) = direct_conn(&mut el);
+            let lender = &mut el.driver.backend.lender;
+            lender.hold_writables = true;
+            lender.script.push_back(Reserve::Lend(64 * 1024, 0));
+            // Less than the second send's minimum: `WouldBlock`, and a `Writable`.
+            lender.script.push_back(Reserve::Lend(0, 0));
+            let first = send_task(&mut el, ctx, pattern(100));
+            let second = send_task(&mut el, ctx, pattern(200));
+
+            el.driver.backend.lender.waits.clear();
+            turn(&mut el, Duration::from_secs(3));
+            assert_eq!(
+                el.driver.backend.lender.waits,
+                [Some(Duration::ZERO)],
+                "the wait after the seal pass"
+            );
+            assert_eq!(first.take(), Some(Ok(100)));
+            assert!(second.get().is_none(), "the second send waits for room");
+            assert_eq!(el.driver.backend.lender.held.len(), 1, "one Writable held");
+
+            el.driver.backend.release_writables();
+            turn_until(&mut el, "the second send settles", |_| {
+                second.get().is_some()
+            });
+            assert_eq!(second.take(), Some(Ok(200)));
+            let wire = received(&mut client);
+            let plain =
+                crate::tls::unbuffered::tests::decrypt_at(&mut peer, &wire).expect("decrypt");
+            let mut both = pattern(100);
+            both.extend_from_slice(&pattern(200));
+            assert_eq!(plain, both);
+        }
     }
 }

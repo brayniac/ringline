@@ -479,7 +479,7 @@ impl<'a> DriverCtx<'a> {
     /// free space takes is sealed into it now (`tls::direct::seal_eager`).
     /// Returns what is left for the `Vec` path, with a record that spilled
     /// and goes out first, or `Settled` when nothing is.
-    #[cfg(tls_direct)]
+    #[cfg(any(tls_direct, all(test, tls_direct_host)))]
     fn send_direct<'d>(
         &mut self,
         conn: ConnId,
@@ -544,7 +544,7 @@ impl<'a> DriverCtx<'a> {
 
     /// Queue a TLS send of `parts` unsealed, guards kept until their bytes
     /// are sealed (`tls-direct-seal`). Refused as `send_inner` refuses.
-    #[cfg(tls_direct)]
+    #[cfg(any(tls_direct, all(test, tls_direct_host)))]
     pub(crate) fn send_plain_parts(
         &mut self,
         conn: ConnId,
@@ -589,7 +589,7 @@ impl<'a> DriverCtx<'a> {
     /// Whether a TLS `send_parts` batch on `conn_index` is queued unsealed
     /// with its guards kept (`send_plain_parts`): a TLS 1.3 connection with
     /// a stream on the backend.
-    #[cfg(tls_direct)]
+    #[cfg(any(tls_direct, all(test, tls_direct_host)))]
     pub(crate) fn plain_parts_eligible(&self, conn_index: u32) -> bool {
         if self.core.tls_table.is_null() || self.backend_conns[conn_index as usize].fd.is_none() {
             return false;
@@ -700,9 +700,9 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
             !self.core.tls_table.is_null() && unsafe { (*self.core.tls_table).has(conn.index) };
         // Sealed straight into the socket's send buffer, or queued unsealed
         // behind an unsealed entry (`tls-direct-seal`).
-        #[cfg(tls_direct)]
+        #[cfg(any(tls_direct, all(test, tls_direct_host)))]
         let mut spill = None;
-        #[cfg(tls_direct)]
+        #[cfg(any(tls_direct, all(test, tls_direct_host)))]
         let data = if tls {
             match self.send_direct(conn, data, id, len)? {
                 Direct::Settled => return Ok(()),
@@ -716,7 +716,7 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         };
         let bytes = if tls {
             let tls_table = unsafe { &mut *self.core.tls_table };
-            #[cfg(tls_direct)]
+            #[cfg(any(tls_direct, all(test, tls_direct_host)))]
             let encrypted = if data.is_empty() {
                 Ok(spill.take().unwrap_or_default())
             } else {
@@ -731,7 +731,7 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
                     },
                 )
             };
-            #[cfg(not(tls_direct))]
+            #[cfg(not(any(tls_direct, all(test, tls_direct_host))))]
             let encrypted =
                 crate::tls::backend_mio::encrypt_for_send_mio(tls_table, conn.index, data);
             match encrypted {
@@ -863,7 +863,7 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
 
         // Behind an unsealed entry (`tls-direct-seal`) the plaintext is
         // queued unsealed too, with the permit, so its records follow.
-        #[cfg(tls_direct)]
+        #[cfg(any(tls_direct, all(test, tls_direct_host)))]
         if tls_bound.is_some() && self.queued_sends[idx].iter().any(|e| e.plain.is_some()) {
             self.queued_sends[idx].push_back(
                 crate::backend::portable::driver::PendingSend::tls_plain(
@@ -1540,7 +1540,7 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
 }
 
 /// What `DriverCtx::send_direct` left for the `Vec` path.
-#[cfg(tls_direct)]
+#[cfg(any(tls_direct, all(test, tls_direct_host)))]
 enum Direct<'d> {
     /// Nothing: sealed, or queued unsealed.
     Settled,

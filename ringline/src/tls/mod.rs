@@ -721,7 +721,7 @@ impl TlsTable {
     }
 
     /// The TLS connection at the given index.
-    #[cfg_attr(not(tls_direct), allow(dead_code))]
+    #[cfg_attr(not(any(tls_direct, all(test, tls_direct_host))), allow(dead_code))]
     pub(crate) fn get(&self, conn_index: u32) -> Option<&TlsConn> {
         self.conns[conn_index as usize].as_ref()
     }
