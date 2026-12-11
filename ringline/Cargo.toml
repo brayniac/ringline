@@ -13,7 +13,7 @@ categories = ["asynchronous", "network-programming"]
 
 [lints.rust.unexpected_cfgs]
 level = "warn"
-check-cfg = ["cfg(has_io_uring)", "cfg(uring_engine)", "cfg(mio_unsupported_force_poll_poll)", "cfg(ringline_hangup_staging)", "cfg(ringline_uring_backend)", "cfg(uring_engine_only)"]
+check-cfg = ["cfg(has_io_uring)", "cfg(uring_engine)", "cfg(mio_unsupported_force_poll_poll)", "cfg(ringline_hangup_staging)", "cfg(ringline_uring_backend)", "cfg(uring_engine_only)", "cfg(tls_direct)"]
 
 [features]
 force-mio = []
@@ -33,6 +33,18 @@ ringkern = []
 # built with its `ring2` and `nvme` features to link. No effect on other
 # targets.
 ringkern-backend = ["ringkern"]
+# Off by default. With `ringkern-backend` on Hermit, TLS 1.3 records are
+# sealed straight into the TCP socket's send buffer, which Ringkern's ring2
+# lends with `sys_ring2_send_reserve` and takes back with
+# `sys_ring2_send_commit`, instead of into a `Vec` that ring2's `SEND` then
+# copies. Guard parts of a TLS `send_parts` batch are kept until their bytes
+# are sealed rather than copied. Needs a Ringkern kernel with those calls.
+# Elsewhere it only compiles the record layer, for its tests. Not with
+# `tls-buffered`.
+tls-direct-seal = []
+# With `tls-direct-seal`: wait for room for one full record at a time
+# rather than for half the send buffer. For measurement.
+tls-direct-record-need = ["tls-direct-seal"]
 testing = []
 # Selects rustls' buffered API (`ServerConnection`/`ClientConnection`,
 # `writer()`/`write_tls()`) for the TLS record layer. Without it the

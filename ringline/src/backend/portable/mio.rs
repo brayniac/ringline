@@ -2854,7 +2854,7 @@ pub(super) mod tests {
         }
         let fd = b.register(client.into(), FdKind::Stream).unwrap();
         // SAFETY: the operation names no memory.
-        unsafe { b.submit(Op::Writable { fd }, 1).unwrap() };
+        unsafe { b.submit(Op::Writable { fd, min: 0 }, 1).unwrap() };
         for _ in 0..5 {
             b.wait(&mut out, Some(Duration::from_millis(5))).unwrap();
         }
@@ -2952,7 +2952,7 @@ pub(super) mod tests {
         let mut b = h.setup();
         let (fd, watch) = reset_stream(&mut h, &mut b, b"");
         assert_eq!(
-            run_op(&mut b, &mut out, Op::Writable { fd }, 1),
+            run_op(&mut b, &mut out, Op::Writable { fd, min: 0 }, 1),
             -libc::ECONNRESET
         );
         submit_recv(&mut b, fd, &mut buf, 2);
@@ -2975,7 +2975,7 @@ pub(super) mod tests {
         let mut b = h.setup();
         let (fd, watch) = reset_stream(&mut h, &mut b, b"hello");
         assert_eq!(
-            run_op(&mut b, &mut out, Op::Writable { fd }, 1),
+            run_op(&mut b, &mut out, Op::Writable { fd, min: 0 }, 1),
             -libc::ECONNRESET
         );
         assert_eq!(run_op(&mut b, &mut out, Op::Hangup { fd }, 2), 1);
@@ -3000,7 +3000,7 @@ pub(super) mod tests {
         let mut b = h.setup();
         let (fd, watch) = reset_stream(&mut h, &mut b, b"");
         assert_eq!(
-            run_op(&mut b, &mut out, Op::Writable { fd }, 1),
+            run_op(&mut b, &mut out, Op::Writable { fd, min: 0 }, 1),
             -libc::ECONNRESET
         );
         assert_eq!(run_op(&mut b, &mut out, Op::Hangup { fd }, 2), 0);
@@ -3048,7 +3048,7 @@ pub(super) mod tests {
         h.peer_close(&mut b, &mut peer);
         wait_for_hangup(&watch);
         assert_eq!(
-            run_op(&mut b, &mut out, Op::Writable { fd }, 2),
+            run_op(&mut b, &mut out, Op::Writable { fd, min: 0 }, 2),
             -libc::EPIPE
         );
         finish(b, &mut out);
@@ -3232,7 +3232,7 @@ pub(super) mod tests {
         let (new, _p1) = h.stream(&mut b);
         assert_eq!(new.slot, old.slot, "the slot was not reused");
         // SAFETY: as above.
-        unsafe { b.submit(Op::Writable { fd: old }, 2).unwrap() };
+        unsafe { b.submit(Op::Writable { fd: old, min: 0 }, 2).unwrap() };
         wait_until(&mut b, &mut out, || {}, |o| has(o, 2));
         assert_eq!(result(&out, 2), -libc::EBADF);
         finish(b, &mut out);

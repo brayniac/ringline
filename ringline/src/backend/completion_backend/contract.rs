@@ -355,7 +355,7 @@ pub(crate) fn each_operation_completes_once<H: Harness>(h: &mut H) {
     }
     h.peer_write(&mut b, &mut peer, b"ping");
     wait_for(h, &mut b, &mut out, no_pump, |o| has(o, 1) && has(o, 2));
-    unsafe { b.submit(Op::Writable { fd }, 3).unwrap() };
+    unsafe { b.submit(Op::Writable { fd, min: 0 }, 3).unwrap() };
     wait_for(h, &mut b, &mut out, no_pump, |o| has(o, 3));
     unsafe { b.submit(Op::ShutdownWrite { fd }, 4).unwrap() };
     wait_for(h, &mut b, &mut out, no_pump, |o| has(o, 4));

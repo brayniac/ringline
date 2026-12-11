@@ -160,6 +160,20 @@ pub(crate) trait Ring2Sys: 'static {
     /// block device, as `KernelRing::takes` decides for the `ringkern`
     /// feature's ring.
     fn takes(fd: RawFd) -> bool;
+    /// `sys_ring2_send_reserve`. The scripted rings in tests have none.
+    #[cfg(feature = "tls-direct-seal")]
+    fn send_reserve(
+        _fd: RawFd,
+        _sock_fd: RawFd,
+        _min: usize,
+    ) -> io::Result<crate::sys::Ring2Reserve> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+    /// `sys_ring2_send_commit`.
+    #[cfg(feature = "tls-direct-seal")]
+    fn send_commit(_fd: RawFd, _sock_fd: RawFd, _token: u64, _n: usize) -> io::Result<usize> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
 }
 
 /// Ringkern's ring2 calls.
@@ -194,6 +208,16 @@ impl Ring2Sys for Kernel {
 
     fn takes(fd: RawFd) -> bool {
         super::kernel_ring::KernelRing::takes(fd)
+    }
+
+    #[cfg(feature = "tls-direct-seal")]
+    fn send_reserve(fd: RawFd, sock_fd: RawFd, min: usize) -> io::Result<crate::sys::Ring2Reserve> {
+        crate::sys::ring2_send_reserve(fd, sock_fd, min)
+    }
+
+    #[cfg(feature = "tls-direct-seal")]
+    fn send_commit(fd: RawFd, sock_fd: RawFd, token: u64, n: usize) -> io::Result<usize> {
+        crate::sys::ring2_send_commit(fd, sock_fd, token, n)
     }
 }
 
@@ -343,6 +367,82 @@ pub(crate) struct RingkernBackend<S: Ring2Sys> {
     /// with its address range.
     regions: Vec<Option<(u16, usize, usize)>>,
     _sys: PhantomData<fn() -> S>,
+}
+
+/// Lending a socket's send buffer (`sys_ring2_send_reserve`,
+/// `sys_ring2_send_commit`), for sealing TLS records into it
+/// (`crate::tls::direct`). Synchronous: neither call goes through the
+/// submission queue. The caller makes sure no `Send`, `SendV`,
+/// `ShutdownWrite` or `Connect` of its own is queued or in flight on the
+/// descriptor, since this backend holds submissions until the next enter and
+/// the kernel's `EBUSY` sees only those it has.
+#[cfg(feature = "tls-direct-seal")]
+impl<S: Ring2Sys> RingkernBackend<S> {
+    fn socket_raw(&self, fd: RingkernFd) -> io::Result<RawFd> {
+        match self.live_fd(fd) {
+            Some(FdEntry {
+                fd: Some(owned),
+                file: false,
+                ..
+            }) => Ok(owned.as_raw_fd()),
+            _ => Err(io::Error::from(io::ErrorKind::NotConnected)),
+        }
+    }
+
+    /// Lends `fd`'s send buffer's free space if at least `min` bytes are
+    /// free; `WouldBlock` if fewer are, or while another operation holds the
+    /// send side (`EAGAIN`, `EBUSY`).
+    pub(crate) fn send_reserve(
+        &mut self,
+        fd: RingkernFd,
+        min: usize,
+    ) -> io::Result<crate::tls::direct::Lent> {
+        let raw = self.socket_raw(fd)?;
+        match S::send_reserve(self.ring.0.as_raw_fd(), raw, min) {
+            Ok(r) => Ok(crate::tls::direct::Lent {
+                ptr0: std::ptr::with_exposed_provenance_mut(r.ptr0 as usize),
+                len0: r.len0 as usize,
+                ptr1: std::ptr::with_exposed_provenance_mut(r.ptr1 as usize),
+                len1: r.len1 as usize,
+                token: r.token,
+            }),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EAGAIN) | Some(libc::EBUSY)) => {
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Queues the first `n` bytes of reservation `token` on `fd` and ends it.
+    pub(crate) fn send_commit(
+        &mut self,
+        fd: RingkernFd,
+        token: u64,
+        n: usize,
+    ) -> io::Result<usize> {
+        let raw = self.socket_raw(fd)?;
+        S::send_commit(self.ring.0.as_raw_fd(), raw, token, n)
+    }
+
+    /// `fd`'s send buffer size (`SO_SNDBUF`), or 0 if it cannot be read.
+    pub(crate) fn send_capacity(&self, fd: RingkernFd) -> usize {
+        let Ok(raw) = self.socket_raw(fd) else {
+            return 0;
+        };
+        let mut v: libc::c_int = 0;
+        let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `v` and `len` are valid for the call.
+        let r = unsafe {
+            libc::getsockopt(
+                raw,
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&raw mut v).cast(),
+                &mut len,
+            )
+        };
+        if r == 0 { v.max(0) as usize } else { 0 }
+    }
 }
 
 impl<S: Ring2Sys> RingkernBackend<S> {
@@ -844,10 +944,12 @@ impl<S: Ring2Sys> CompletionBackend for RingkernBackend<S> {
                 };
                 self.queue(sqe, user_data, slot, Kind::Send);
             }
-            Op::Writable { .. } => {
+            Op::Writable { min, .. } => {
+                // `len`: the minimum free bytes for `POLLOUT` (0: any).
                 let sqe = Ring2Sqe {
                     opcode: RING2_OP_POLL,
                     arg: u64::from(RING2_POLLOUT),
+                    len: u64::from(min),
                     ..sqe
                 };
                 self.queue(sqe, user_data, slot, Kind::Writable);
@@ -1319,7 +1421,7 @@ mod tests {
             (all, -libc::EPIPE),
         ] {
             // SAFETY: names no memory.
-            unsafe { b.submit(Op::Writable { fd }, 1).unwrap() };
+            unsafe { b.submit(Op::Writable { fd, min: 0 }, 1).unwrap() };
             assert!(poll(&mut b).is_empty());
             let sqe = last_sqe(RING2_OP_POLL);
             assert_eq!(sqe.arg, u64::from(RING2_POLLOUT));
@@ -1328,7 +1430,7 @@ mod tests {
         }
         // An error result passes through.
         // SAFETY: names no memory.
-        unsafe { b.submit(Op::Writable { fd }, 2).unwrap() };
+        unsafe { b.submit(Op::Writable { fd, min: 0 }, 2).unwrap() };
         poll(&mut b);
         script(ring_ud(RING2_OP_POLL), -libc::ECANCELED, 0);
         assert_eq!(poll(&mut b), vec![c(2, -libc::ECANCELED)]);

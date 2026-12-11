@@ -56,8 +56,12 @@ pub(crate) mod handshake_deadline;
 // item in the module would be dead code.
 #[cfg(not(feature = "tls-buffered"))]
 mod ciphertext;
+#[cfg(all(feature = "tls-direct-seal", not(feature = "tls-buffered")))]
+pub(crate) mod direct;
 #[cfg(not(feature = "tls-buffered"))]
 pub(crate) mod unbuffered;
+#[cfg(all(feature = "tls-direct-seal", feature = "tls-buffered"))]
+compile_error!("tls-direct-seal needs the unbuffered engine; it does not build with tls-buffered");
 
 /// Information about a negotiated TLS session.
 pub struct TlsInfo {

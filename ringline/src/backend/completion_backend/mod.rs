@@ -232,7 +232,10 @@ pub(crate) enum Op<F> {
     /// negated errno when it has an error or is shut down in both
     /// directions (`-EPIPE` when no error is recorded). After only a local
     /// `ShutdownWrite`, Linux completes it with 0 and macOS with `-EPIPE`.
-    Writable { fd: F },
+    /// `min`: the free bytes in the socket's send buffer the completion
+    /// waits for, 0 for any room. Only the Ringkern backend reads it (ring2
+    /// `POLL`'s `len`); the others complete on any room.
+    Writable { fd: F, min: u32 },
     /// Complete with 0 when the peer has finished or reset its side and no
     /// bytes are waiting. When bytes are waiting, complete with 1 at once, or
     /// wait for the FIN or reset and complete with 0 or 1. After a 1 the
@@ -330,7 +333,7 @@ impl<F: Copy> Op<F> {
             Op::Recv { fd, .. }
             | Op::Send { fd, .. }
             | Op::SendV { fd, .. }
-            | Op::Writable { fd }
+            | Op::Writable { fd, .. }
             | Op::Hangup { fd }
             | Op::ReadClosed { fd }
             | Op::Connect { fd, .. }

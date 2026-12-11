@@ -990,6 +990,335 @@ fn encrypt_with<C: UnbufferedEngine>(
     (result, peer_closed)
 }
 
+/// Plaintext for [`seal_into_lent`]: the parts of a send in order, and how
+/// far into them sealing has got.
+#[cfg(feature = "tls-direct-seal")]
+pub(crate) struct PlainCursor<'a> {
+    pub(crate) parts: &'a [&'a [u8]],
+    pub(crate) part: usize,
+    pub(crate) off: usize,
+}
+
+#[cfg(feature = "tls-direct-seal")]
+impl<'a> PlainCursor<'a> {
+    pub(crate) fn new(parts: &'a [&'a [u8]], part: usize, off: usize) -> Self {
+        let mut c = Self { parts, part, off };
+        c.skip_empty();
+        c
+    }
+
+    fn skip_empty(&mut self) {
+        while self.part < self.parts.len() && self.off >= self.parts[self.part].len() {
+            self.part += 1;
+            self.off = 0;
+        }
+    }
+
+    pub(crate) fn done(&self) -> bool {
+        self.part >= self.parts.len()
+    }
+
+    /// The rest of the current part.
+    fn rest(&self) -> &'a [u8] {
+        &self.parts[self.part][self.off..]
+    }
+
+    /// Plaintext bytes left in every part.
+    pub(crate) fn remaining(&self) -> usize {
+        if self.done() {
+            return 0;
+        }
+        self.parts[self.part].len() - self.off
+            + self.parts[self.part + 1..]
+                .iter()
+                .map(|p| p.len())
+                .sum::<usize>()
+    }
+
+    fn advance(&mut self, n: usize) {
+        self.off += n;
+        self.skip_empty();
+    }
+}
+
+/// Plaintext of the record [`seal_into_lent`] seals into a stack buffer and
+/// copies across the end of the first piece and the start of the second, or
+/// hands back as spill.
+#[cfg(feature = "tls-direct-seal")]
+pub(crate) const STRADDLE_PLAINTEXT: usize = 1024;
+
+/// What [`seal_into_lent`] sealed into one reservation.
+#[cfg(feature = "tls-direct-seal")]
+pub(crate) struct LentSeal {
+    /// Bytes to commit: the first piece's sealed prefix, or the whole first
+    /// piece and the second piece's prefix.
+    pub(crate) committed: usize,
+    /// One record sealed after the committed bytes that did not fit them;
+    /// it goes on the wire next, before anything else sealed later.
+    pub(crate) spill: Option<Vec<u8>>,
+}
+
+/// One reservation's sealing (`seal_into_lent`), run inside one
+/// `WriteTraffic`.
+#[cfg(feature = "tls-direct-seal")]
+struct LentJob<'s, 'p> {
+    src: &'s mut PlainCursor<'p>,
+    p0: &'s mut [u8],
+    p1: &'s mut [u8],
+    frag: usize,
+    overhead: usize,
+    pos0: usize,
+    pos1: usize,
+    spill: Option<Vec<u8>>,
+}
+
+#[cfg(feature = "tls-direct-seal")]
+type Encrypt<'e> = dyn FnMut(&[u8], &mut [u8]) -> Result<usize, EncryptError> + 'e;
+
+#[cfg(feature = "tls-direct-seal")]
+fn encrypt_failed(e: EncryptError) -> io::Error {
+    match e {
+        EncryptError::EncryptExhausted => {
+            io::Error::other("TLS traffic keys exhausted; connection must close")
+        }
+        e => io::Error::other(e),
+    }
+}
+
+#[cfg(feature = "tls-direct-seal")]
+impl LentJob<'_, '_> {
+    fn committed(&self) -> usize {
+        if self.pos1 > 0 {
+            debug_assert_eq!(self.pos0, self.p0.len());
+            self.p0.len() + self.pos1
+        } else {
+            self.pos0
+        }
+    }
+
+    /// Seal records into `dst` from `*pos`, each sized to end at the end of
+    /// `dst` if it would otherwise not fit, until the plaintext ends or fewer
+    /// than one record's overhead plus one byte is left. Returns true when an
+    /// `encrypt` failed for records rustls had queued (a `key_update`) that
+    /// no record fits beside: rustls has then moved them to its own queue,
+    /// and the next `encrypt` must succeed before this `WriteTraffic` is
+    /// left.
+    fn fill(
+        src: &mut PlainCursor<'_>,
+        dst: &mut [u8],
+        pos: &mut usize,
+        frag: usize,
+        overhead: usize,
+        enc: &mut Encrypt<'_>,
+    ) -> io::Result<bool> {
+        while !src.done() {
+            let room = dst.len() - *pos;
+            if room <= overhead {
+                return Ok(false);
+            }
+            let rest = src.rest();
+            let mut p = rest.len().min(frag).min(room - overhead);
+            loop {
+                match enc(&rest[..p], &mut dst[*pos..]) {
+                    Ok(n) => {
+                        *pos += n;
+                        src.advance(p);
+                        break;
+                    }
+                    Err(EncryptError::InsufficientSize(e)) => {
+                        // Queued records ride in front of the data: shrink
+                        // the data by what they take, so the record still
+                        // ends at the end of `dst`.
+                        let over = e.required_size.saturating_sub(room);
+                        if over == 0 || over >= p {
+                            return Ok(true);
+                        }
+                        p -= over;
+                    }
+                    Err(e) => return Err(encrypt_failed(e)),
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Seal one record of up to [`STRADDLE_PLAINTEXT`] bytes into a stack
+    /// buffer with room for queued records. Returns its bytes and length.
+    fn seal_small(
+        &mut self,
+        enc: &mut Encrypt<'_>,
+    ) -> io::Result<([u8; STRADDLE_PLAINTEXT + 64 + QUEUED_RECORD_ROOM], usize)> {
+        let mut tmp = [0u8; STRADDLE_PLAINTEXT + 64 + QUEUED_RECORD_ROOM];
+        let rest = self.src.rest();
+        let mut p = rest.len().min(STRADDLE_PLAINTEXT).min(self.frag);
+        loop {
+            match enc(&rest[..p], &mut tmp) {
+                Ok(n) => {
+                    self.src.advance(p);
+                    return Ok((tmp, n));
+                }
+                Err(EncryptError::InsufficientSize(e)) => {
+                    let over = e.required_size.saturating_sub(tmp.len());
+                    if over == 0 || over >= p {
+                        return Err(io::Error::other(
+                            "queued TLS records do not fit the straddle buffer",
+                        ));
+                    }
+                    p -= over;
+                }
+                Err(e) => return Err(encrypt_failed(e)),
+            }
+        }
+    }
+
+    fn run(&mut self, enc: &mut Encrypt<'_>) -> io::Result<()> {
+        let (frag, overhead) = (self.frag, self.overhead);
+        let stuck = Self::fill(self.src, self.p0, &mut self.pos0, frag, overhead, enc)?;
+        if self.src.done() {
+            return Ok(());
+        }
+        let gap = self.p0.len() - self.pos0;
+        if stuck || gap > 0 {
+            // Piece 0 must end exactly before piece 1 is used (the commit
+            // queues piece 0 to its last byte first): one small record
+            // across the boundary. Without room for it in piece 1, the tail
+            // of piece 0 stays free, unless an `encrypt` failed, in which
+            // case the record is sealed anyway and spills.
+            let fits = self.p1.len() >= STRADDLE_PLAINTEXT + 64 + QUEUED_RECORD_ROOM;
+            if !fits && !stuck {
+                return Ok(());
+            }
+            let (tmp, n) = self.seal_small(enc)?;
+            if fits && n > gap {
+                self.p0[self.pos0..].copy_from_slice(&tmp[..gap]);
+                self.pos0 = self.p0.len();
+                self.p1[..n - gap].copy_from_slice(&tmp[gap..n]);
+                self.pos1 = n - gap;
+            } else {
+                self.spill = Some(tmp[..n].to_vec());
+                return Ok(());
+            }
+        }
+        if self.src.done() || self.p1.is_empty() {
+            return Ok(());
+        }
+        let stuck = Self::fill(self.src, self.p1, &mut self.pos1, frag, overhead, enc)?;
+        if stuck {
+            let (tmp, n) = self.seal_small(enc)?;
+            self.spill = Some(tmp[..n].to_vec());
+        }
+        Ok(())
+    }
+}
+
+/// `encrypt_with`'s state handling around one [`LentJob`].
+#[cfg(feature = "tls-direct-seal")]
+fn seal_lent_with<C: UnbufferedEngine>(
+    conn: &mut C,
+    incoming: &mut CiphertextBuf,
+    failed: &mut bool,
+    job: &mut LentJob<'_, '_>,
+) -> (io::Result<()>, bool) {
+    let mut peer_closed = false;
+    let result = loop {
+        let status = conn.process(incoming.pending());
+        let discard = status.discard;
+        let mut again = false;
+        let result = match status.state {
+            Ok(ConnectionState::WriteTraffic(mut wt)) => {
+                job.run(&mut |pt: &[u8], dst: &mut [u8]| wt.encrypt(pt, dst))
+            }
+            Ok(ConnectionState::EncodeTlsData(_)) => Err(io::Error::other(
+                "a queued TLS record was dropped by the encrypt path",
+            )),
+            Ok(ConnectionState::PeerClosed) => {
+                again = !peer_closed;
+                peer_closed = true;
+                Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "TLS connection not ready to encrypt application data",
+                ))
+            }
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "TLS connection not ready to encrypt application data",
+            )),
+            Err(e) => {
+                *failed = true;
+                Err(io::Error::other(e))
+            }
+        };
+        incoming.discard(discard);
+        if again {
+            continue;
+        }
+        break result;
+    };
+    (result, peer_closed)
+}
+
+/// Seal TLS records from `src` into `p0` and then `p1`, two pieces of memory
+/// lent by the backend (ring2's `sys_ring2_send_reserve`), inside one
+/// `WriteTraffic`. Records sized by the connection's fragment length, the
+/// last one in each piece sized to end at its end; a record never spans two
+/// parts of `src`. When `p1` is used, `p0` is filled exactly, with a small
+/// straddle record copied across the boundary if 1 to 22 bytes, or too few
+/// for a queued `key_update` plus a record, are left. An `encrypt` that fails
+/// is never the last call (see `encrypt_with`): the record after it is sealed
+/// anyway and returned as spill when it does not fit.
+///
+/// Returns what to commit even with an error: records sealed before it have
+/// spent their sequence numbers and must go out, and the caller closes the
+/// connection.
+#[cfg(feature = "tls-direct-seal")]
+pub(crate) fn seal_into_lent(
+    tls_conn: &mut TlsConn,
+    src: &mut PlainCursor<'_>,
+    p0: &mut [u8],
+    p1: &mut [u8],
+) -> (LentSeal, io::Result<()>) {
+    let frag = tls_conn.max_plaintext_per_record.max(1);
+    let overhead = crate::tls::negotiated_record_overhead(&tls_conn.conn);
+    let none = LentSeal {
+        committed: 0,
+        spill: None,
+    };
+    let Some(conn) = tls_conn.conn.as_unbuffered_mut() else {
+        return (none, Err(io::Error::from(io::ErrorKind::InvalidInput)));
+    };
+    if conn.failed {
+        return (
+            none,
+            Err(io::Error::other(
+                "TLS connection failed on receive; connection closing",
+            )),
+        );
+    }
+    let mut job = LentJob {
+        src,
+        p0,
+        p1,
+        frag,
+        overhead,
+        pos0: 0,
+        pos1: 0,
+        spill: None,
+    };
+    let (kind, incoming, _, failed) = conn.split_mut();
+    let (result, peer_closed) = match kind {
+        UnbufferedKind::Server(c) => seal_lent_with(c, incoming, failed, &mut job),
+        UnbufferedKind::Client(c) => seal_lent_with(c, incoming, failed, &mut job),
+    };
+    let sealed = LentSeal {
+        committed: job.committed(),
+        spill: job.spill.take(),
+    };
+    if peer_closed {
+        tls_conn.peer_sent_close_notify = true;
+    }
+    (sealed, result)
+}
+
 /// Room [`encrypt_to_vec`] leaves in each destination beyond the ciphertext of
 /// the plaintext it hands rustls, for records rustls has queued and writes in
 /// front of that plaintext: a TLS 1.3 `key_update` record is 27 bytes and an

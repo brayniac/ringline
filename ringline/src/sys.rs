@@ -208,6 +208,15 @@ mod ring2_sys {
         pub(super) fn sys_ring2_enter(fd: i32, args: *mut super::Ring2Enter) -> isize;
         pub(super) fn sys_ring2_wake(fd: i32) -> i32;
         pub(super) fn sys_ring2_register(fd: i32, addr: *mut u8, len: usize) -> i32;
+        #[cfg(feature = "tls-direct-seal")]
+        pub(super) fn sys_ring2_send_reserve(
+            fd: i32,
+            sock_fd: i32,
+            min: usize,
+            out: *mut super::Ring2Reserve,
+        ) -> i32;
+        #[cfg(feature = "tls-direct-seal")]
+        pub(super) fn sys_ring2_send_commit(fd: i32, sock_fd: i32, token: u64, n: usize) -> isize;
     }
 }
 
@@ -433,6 +442,55 @@ pub(crate) unsafe fn ring2_register(fd: RawFd, addr: *mut u8, len: usize) -> io:
     // SAFETY: the caller's obligation.
     let id = unsafe { ring2_sys::sys_ring2_register(fd, addr, len) };
     hermit_result(id as isize).map(|id| id as u16)
+}
+
+/// `sys_ring2_send_reserve`'s output: the send buffer's free space as at
+/// most two pieces, and the token for `sys_ring2_send_commit`.
+#[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Ring2Reserve {
+    pub(crate) ptr0: u64,
+    pub(crate) len0: u64,
+    pub(crate) ptr1: u64,
+    pub(crate) len1: u64,
+    pub(crate) token: u64,
+}
+
+/// `sys_ring2_send_reserve`: lends socket `sock_fd`'s send buffer's free
+/// space if at least `min` bytes are free (`EAGAIN` otherwise). Until
+/// [`ring2_send_commit`], nothing else is queued on the socket.
+#[cfg(all(
+    target_os = "hermit",
+    feature = "ringkern-backend",
+    feature = "tls-direct-seal"
+))]
+pub(crate) fn ring2_send_reserve(
+    fd: RawFd,
+    sock_fd: RawFd,
+    min: usize,
+) -> io::Result<Ring2Reserve> {
+    let mut out = Ring2Reserve::default();
+    // SAFETY: `out` is a writable `Ring2Reserve`.
+    let ret = unsafe { ring2_sys::sys_ring2_send_reserve(fd, sock_fd, min, &mut out) };
+    hermit_result(ret as isize).map(|_| out)
+}
+
+/// `sys_ring2_send_commit`: queues the first `n` bytes of reservation
+/// `token` and ends it.
+#[cfg(all(
+    target_os = "hermit",
+    feature = "ringkern-backend",
+    feature = "tls-direct-seal"
+))]
+pub(crate) fn ring2_send_commit(
+    fd: RawFd,
+    sock_fd: RawFd,
+    token: u64,
+    n: usize,
+) -> io::Result<usize> {
+    // SAFETY: plain call with integer arguments.
+    hermit_result(unsafe { ring2_sys::sys_ring2_send_commit(fd, sock_fd, token, n) })
 }
 
 /// A Hermit kernel call's return value: the value, or the negative errno it

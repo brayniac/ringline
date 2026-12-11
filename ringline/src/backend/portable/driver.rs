@@ -1873,7 +1873,7 @@ impl Driver {
         let generation = self.connections.generation(conn_index);
         let user_data = encode_user_data(UD_WRITABLE, conn_index, generation);
         // SAFETY: the operation names no memory.
-        match unsafe { self.backend.submit(Op::Writable { fd }, user_data) } {
+        match unsafe { self.backend.submit(Op::Writable { fd, min: 0 }, user_data) } {
             Ok(()) => {
                 self.backend_conns[idx].send = SendSide::Writable;
                 true

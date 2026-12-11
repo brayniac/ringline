@@ -1500,3 +1500,324 @@ fn a_close_notify_while_a_receive_is_in_flight_sees_the_partial_message() {
     // SAFETY: nothing was written.
     unsafe { client.conn.as_unbuffered_mut().unwrap().recv_done(0) };
 }
+
+/// Sealing into lent memory (`crate::tls::direct`) against a fake lender
+/// with ring2's reserve and commit rules.
+#[cfg(feature = "tls-direct-seal")]
+mod direct {
+    use std::io;
+
+    use super::{conn_pair, decrypt_at, handshake, queue_key_update_reply};
+    use crate::accumulator::AccumulatorTable;
+    use crate::tls::direct::{
+        Lender, Lent, PlainPart, Step, TlsPlain, need, seal_eager, seal_queued,
+    };
+    use crate::tls::{DEFAULT_MAX_PLAINTEXT_PER_RECORD, TlsConn};
+
+    const OVERHEAD: usize = 5 + 1 + 16;
+    const RECORD: usize = DEFAULT_MAX_PLAINTEXT_PER_RECORD + OVERHEAD;
+
+    /// A send buffer as ring2 lends it: a ring of `buf.len()` bytes, `len`
+    /// queued from `read`; a reservation is the free space from the write
+    /// position, and a commit queues its first `n` bytes.
+    struct Fake {
+        buf: Vec<u8>,
+        read: usize,
+        len: usize,
+        open: Option<(u64, usize)>,
+        next: u64,
+        /// The minimum of every reserve, successful or not.
+        mins: Vec<usize>,
+        /// Bytes drained so far, in order: what the peer receives.
+        wire: Vec<u8>,
+    }
+
+    impl Fake {
+        fn new(cap: usize) -> Self {
+            Self {
+                buf: vec![0xAA; cap],
+                read: 0,
+                len: 0,
+                open: None,
+                next: 1,
+                mins: Vec::new(),
+                wire: Vec::new(),
+            }
+        }
+
+        /// Queue `n` filler bytes that are drained without reaching `wire`,
+        /// to move the write position.
+        fn filler(&mut self, n: usize) {
+            assert!(self.len + n <= self.buf.len());
+            self.len += n;
+        }
+
+        fn discard(&mut self, n: usize) {
+            assert!(n <= self.len);
+            self.read = (self.read + n) % self.buf.len();
+            self.len -= n;
+        }
+
+        /// The peer acknowledges `n` bytes.
+        fn drain(&mut self, n: usize) {
+            let n = n.min(self.len);
+            for i in 0..n {
+                self.wire.push(self.buf[(self.read + i) % self.buf.len()]);
+            }
+            self.discard(n);
+        }
+
+        fn drain_all(&mut self) {
+            self.drain(self.len);
+        }
+    }
+
+    impl Lender for Fake {
+        fn reserve(&mut self, min: usize) -> io::Result<Lent> {
+            self.mins.push(min);
+            let cap = self.buf.len();
+            let free = cap - self.len;
+            if self.open.is_some() || free < min.min(cap) {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+            if self.len == 0 {
+                self.read = 0;
+            }
+            let offset = (self.read + self.len) % cap;
+            let len0 = free.min(cap - offset);
+            let token = self.next;
+            self.next += 1;
+            self.open = Some((token, free));
+            let base = self.buf.as_mut_ptr();
+            Ok(Lent {
+                // SAFETY: `offset` is inside the buffer.
+                ptr0: unsafe { base.add(offset) },
+                len0,
+                ptr1: base,
+                len1: free - len0,
+                token,
+            })
+        }
+
+        fn commit(&mut self, token: u64, n: usize) -> io::Result<usize> {
+            let (open, free) = self.open.take().expect("a reservation is open");
+            assert_eq!(open, token);
+            assert!(n <= free, "commit of {n} past the {free} lent");
+            self.len += n;
+            Ok(n)
+        }
+    }
+
+    fn pair() -> (TlsConn, TlsConn) {
+        let (mut server, mut client) = conn_pair();
+        let mut accs = AccumulatorTable::new_with_max(4, 64 * 1024, 4 << 20);
+        handshake(&mut server, &mut client, &mut accs);
+        (server, client)
+    }
+
+    fn pattern(n: usize) -> Vec<u8> {
+        (0..n).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// Seal all of `plain` through `fake`, draining whenever it waits.
+    fn seal_all(server: &mut TlsConn, fake: &mut Fake, plain: &mut TlsPlain) {
+        let cap = fake.buf.len();
+        for _ in 0..1000 {
+            match seal_queued(server, plain, fake, cap).expect("seal") {
+                Step::Done => return,
+                Step::NeedRoom(_) => fake.drain_all(),
+                Step::Spill(v) => panic!("unexpected spill of {} bytes", v.len()),
+            }
+        }
+        panic!("no progress");
+    }
+
+    /// A reservation whose free space wraps: records fill piece 0 to its
+    /// last byte (the commit queues piece 0 before piece 1), then piece 1.
+    #[test]
+    fn a_wrapping_reservation_fills_piece_0_exactly() {
+        let (mut server, mut client) = pair();
+        let mut fake = Fake::new(64 * 1024);
+        // Write position 40000 from the start, read position 30000: piece 0
+        // is 40000..65536, piece 1 is 0..30000.
+        fake.filler(40_000);
+        fake.discard(30_000);
+        let plaintext = pattern(40_000);
+        let mut plain = TlsPlain::data(vec![PlainPart::Owned(plaintext.clone())]);
+        let step = seal_queued(&mut server, &mut plain, &mut fake, 0).expect("seal");
+        assert!(matches!(step, Step::Done));
+        // Piece 0 (25536 bytes) ended exactly and piece 1 was used.
+        assert!(fake.len > 10_000 + 25_536, "queued {}", fake.len);
+        fake.discard(10_000);
+        fake.drain_all();
+        assert_eq!(
+            decrypt_at(&mut client, &fake.wire).expect("decrypt"),
+            plaintext
+        );
+    }
+
+    /// 1 to 22 bytes left at the end of piece 0, too few for a record: a
+    /// small record straddles the boundary.
+    #[test]
+    fn a_straddle_record_crosses_the_end_of_piece_0() {
+        let (mut server, mut client) = pair();
+        let cap = 64 * 1024;
+        let mut fake = Fake::new(cap);
+        // Piece 0 holds two full records and 10 bytes.
+        let len0 = 2 * RECORD + 10;
+        fake.filler(cap - len0);
+        fake.discard(cap - len0 - 1);
+        fake.discard(1);
+        // Now empty with read == write == cap - len0, which a reserve would
+        // reset to 0; keep one byte queued so it does not.
+        let mut fake2 = Fake::new(cap);
+        fake2.filler(cap - len0);
+        fake2.discard(cap - len0 - 1);
+        let plaintext = pattern(3 * DEFAULT_MAX_PLAINTEXT_PER_RECORD);
+        let mut plain = TlsPlain::data(vec![PlainPart::Owned(plaintext.clone())]);
+        let step = seal_queued(&mut server, &mut plain, &mut fake2, 0).expect("seal");
+        assert!(matches!(step, Step::Done));
+        fake2.discard(1);
+        fake2.drain_all();
+        assert_eq!(
+            decrypt_at(&mut client, &fake2.wire).expect("decrypt"),
+            plaintext
+        );
+        drop(fake);
+    }
+
+    /// A buffer with less than `need` free makes the entry wait for `need`,
+    /// which is half the buffer for a large send; it then finishes.
+    #[test]
+    fn a_full_buffer_waits_for_need() {
+        let (mut server, mut client) = pair();
+        let cap = 64 * 1024;
+        let mut fake = Fake::new(cap);
+        let plaintext = pattern(1 << 20);
+        let mut plain = TlsPlain::data(vec![PlainPart::Owned(plaintext.clone())]);
+        let step = seal_queued(&mut server, &mut plain, &mut fake, cap).expect("seal");
+        let Step::NeedRoom(n) = step else {
+            panic!("a 1 MiB send through 64 KiB waits");
+        };
+        let expect = if cfg!(feature = "tls-direct-record-need") {
+            RECORD + 64
+        } else {
+            cap / 2
+        };
+        assert_eq!(n, expect);
+        assert_eq!(*fake.mins.last().unwrap(), n);
+        let mut rounds = 1;
+        loop {
+            fake.drain(n);
+            match seal_queued(&mut server, &mut plain, &mut fake, cap).expect("seal") {
+                Step::Done => break,
+                Step::NeedRoom(m) => assert!(m <= n),
+                Step::Spill(_) => panic!("spill"),
+            }
+            rounds += 1;
+        }
+        fake.drain_all();
+        assert_eq!(
+            decrypt_at(&mut client, &fake.wire).expect("decrypt"),
+            plaintext
+        );
+        // 1 MiB of plaintext is 1,049,984 bytes of ciphertext; refills of
+        // 32 KiB take about 33 rounds.
+        assert!((17..=40).contains(&rounds), "{rounds} rounds");
+        assert_eq!(need(&server, 100, cap), 100 + OVERHEAD + 64);
+    }
+
+    /// No piece 1, and room for two records and 10 bytes: the records are
+    /// committed and the 10 bytes stay free (too few for a record), so the
+    /// commit is shorter than the reservation.
+    #[test]
+    fn a_partial_commit_leaves_the_tail_free() {
+        let (mut server, mut client) = pair();
+        let cap = 64 * 1024;
+        let mut fake = Fake::new(cap);
+        // Queued from 0: the free space is one piece, to the end.
+        fake.filler(cap - (2 * RECORD + 10));
+        let plaintext = pattern(3 * DEFAULT_MAX_PLAINTEXT_PER_RECORD);
+        let (consumed, spill) = seal_eager(&mut server, &plaintext, &mut fake).expect("seal");
+        assert!(spill.is_none());
+        assert_eq!(consumed, 2 * DEFAULT_MAX_PLAINTEXT_PER_RECORD);
+        assert_eq!(fake.len, cap - 10);
+        fake.discard(cap - (2 * RECORD + 10));
+        fake.drain_all();
+        assert_eq!(
+            decrypt_at(&mut client, &fake.wire).expect("decrypt"),
+            &plaintext[..consumed]
+        );
+    }
+
+    /// The peer asked for a key update: rustls writes the answer ahead of
+    /// the next record. With a piece 0 too small for the answer and a
+    /// record, the `encrypt` there fails and the record after it carries
+    /// the answer across the boundary, so the peer decrypts every record.
+    #[test]
+    fn a_key_update_between_records_stays_in_order() {
+        for room in [100usize, 60, 49, 40, 30, 10] {
+            let (mut server, mut client) = conn_pair();
+            let mut accs = AccumulatorTable::new_with_max(4, 64 * 1024, 4 << 20);
+            handshake(&mut server, &mut client, &mut accs);
+            let first = pattern(1000);
+            let cap = 64 * 1024;
+            let mut fake = Fake::new(cap);
+            let (consumed, _) = seal_eager(&mut server, &first, &mut fake).expect("seal");
+            assert_eq!(consumed, first.len());
+            fake.drain_all();
+            let sent = fake.wire.clone();
+            queue_key_update_reply(&mut server, &mut client, &mut accs);
+            // Piece 0 is the last `room` bytes, piece 1 the rest.
+            fake.filler(cap - room);
+            fake.discard(cap - room - 1);
+            let second = pattern(40_000);
+            let mut plain = TlsPlain::data(vec![PlainPart::Owned(second.clone())]);
+            let step = seal_queued(&mut server, &mut plain, &mut fake, 0)
+                .unwrap_or_else(|e| panic!("room {room}: {e}"));
+            assert!(matches!(step, Step::Done), "room {room}");
+            fake.discard(1);
+            fake.wire.clear();
+            fake.drain_all();
+            let mut all = sent;
+            all.extend_from_slice(&fake.wire);
+            let mut expect = first.clone();
+            expect.extend_from_slice(&second);
+            let got = decrypt_at(&mut client, &all).unwrap_or_else(|e| panic!("room {room}: {e}"));
+            assert_eq!(got.len(), expect.len(), "room {room}");
+            assert!(got == expect, "room {room}");
+        }
+    }
+
+    /// As above with piece 1 too small for a straddle record: the record
+    /// after the failed `encrypt` is sealed anyway and spills, and the next
+    /// seal works (leaving `WriteTraffic` after a failed `encrypt` would make
+    /// the next `process` return the answer as `EncodeTlsData`).
+    #[test]
+    fn a_key_update_with_no_room_for_a_straddle_spills() {
+        let (mut server, mut client) = conn_pair();
+        let mut accs = AccumulatorTable::new_with_max(4, 64 * 1024, 4 << 20);
+        handshake(&mut server, &mut client, &mut accs);
+        let cap = 64 * 1024;
+        let mut fake = Fake::new(cap);
+        queue_key_update_reply(&mut server, &mut client, &mut accs);
+        // Free space 90 bytes: piece 0 the last 40, piece 1 the first 50.
+        fake.filler(50 + cap - 90);
+        fake.discard(50);
+        let (consumed, spill) = seal_eager(&mut server, b"abc", &mut fake).expect("seal");
+        assert_eq!(consumed, 3);
+        let spill = spill.expect("the record after the failed encrypt spills");
+        assert_eq!(fake.len, cap - 90, "nothing committed");
+        let mut wire = spill;
+        let mut fake = Fake::new(cap);
+        let (consumed, spill) = seal_eager(&mut server, b"defgh", &mut fake).expect("next seal");
+        assert_eq!(consumed, 5);
+        assert!(spill.is_none());
+        fake.drain_all();
+        wire.extend_from_slice(&fake.wire);
+        assert_eq!(
+            decrypt_at(&mut client, &wire).expect("decrypt"),
+            b"abcdefgh"
+        );
+    }
+}

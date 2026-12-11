@@ -785,7 +785,7 @@ mod tests {
         let mut out = Vec::new();
         b.drain(&mut out, Instant::now()).unwrap();
         // SAFETY: the operation names no memory.
-        let _ = unsafe { b.submit(Op::Writable { fd }, 1) };
+        let _ = unsafe { b.submit(Op::Writable { fd, min: 0 }, 1) };
     }
 
     #[test]

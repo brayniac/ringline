@@ -19,6 +19,14 @@ fn main() {
     // Cargo passes a `--cfg` set in RUSTFLAGS to the build script as a
     // `CARGO_CFG_*` variable, as it does the target's cfgs.
     let uring_backend = std::env::var_os("CARGO_CFG_RINGLINE_URING_BACKEND").is_some();
+    // `tls_direct`: the driver seals TLS records into ring2's lent send
+    // buffer (`tls-direct-seal` on Hermit with `ringkern-backend`).
+    if target_os == "hermit"
+        && std::env::var_os("CARGO_FEATURE_TLS_DIRECT_SEAL").is_some()
+        && std::env::var_os("CARGO_FEATURE_RINGKERN_BACKEND").is_some()
+    {
+        println!("cargo:rustc-cfg=tls_direct");
+    }
     if target_os == "linux" && !force_mio && kernel_version_sufficient() {
         if uring_backend {
             println!("cargo:rustc-cfg=uring_engine_only");
