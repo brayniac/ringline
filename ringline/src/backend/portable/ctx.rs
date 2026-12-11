@@ -471,6 +471,133 @@ impl<'a> DriverCtx<'a> {
             )
         }
     }
+
+    /// The direct TLS path of `send_inner` (`tls-direct-seal`). Behind an
+    /// unsealed entry, `data` is copied into an unsealed entry of its own,
+    /// so that its records follow that entry's. With nothing queued or in
+    /// flight on a TLS 1.3 connection, as much of `data` as the socket's
+    /// free space takes is sealed into it now (`tls::direct::seal_eager`).
+    /// Returns what is left for the `Vec` path, with a record that spilled
+    /// and goes out first, or `Settled` when nothing is.
+    #[cfg(tls_direct)]
+    fn send_direct<'d>(
+        &mut self,
+        conn: ConnId,
+        data: &'d [u8],
+        id: Option<crate::runtime::send_completion::SendId>,
+        len: u32,
+    ) -> io::Result<Direct<'d>> {
+        use crate::backend::portable::driver::{BackendLender, PendingSend, SendSide};
+        let idx = conn.index as usize;
+        if self.queued_sends[idx].iter().any(|e| e.plain.is_some()) {
+            let plain =
+                crate::tls::direct::TlsPlain::data(vec![crate::tls::direct::PlainPart::Owned(
+                    data.to_vec(),
+                )]);
+            self.queued_sends[idx].push_back(PendingSend::tls_plain(
+                plain,
+                id.map(|id| (id, len)),
+                None,
+            ));
+            self.mark_send_dirty(idx);
+            return Ok(Direct::Settled);
+        }
+        let state = &self.backend_conns[idx];
+        let idle =
+            !crate::backend::portable::driver::sends_outstanding(&self.queued_sends[idx], state)
+                && matches!(state.send, SendSide::Idle | SendSide::Writable);
+        let Some(fd) = state.fd.filter(|_| idle && !data.is_empty()) else {
+            return Ok(Direct::Rest(data, None));
+        };
+        // SAFETY: `send_inner` found the table non-null; the driver owns it
+        // for the life of this context.
+        let tls_table = unsafe { &mut *self.core.tls_table };
+        let Some(tls_conn) = tls_table
+            .get_mut(conn.index)
+            .filter(|c| crate::tls::direct::eligible(c))
+        else {
+            return Ok(Direct::Rest(data, None));
+        };
+        let mut lender = BackendLender {
+            backend: self.backend,
+            fd,
+        };
+        match crate::tls::direct::seal_eager(tls_conn, data, &mut lender) {
+            Ok((consumed, None)) if consumed == data.len() => {
+                if let Some(id) = id {
+                    self.core.settled_sends.push_back((id, Ok(len)));
+                }
+                Ok(Direct::Settled)
+            }
+            Ok((consumed, spill)) => Ok(Direct::Rest(&data[consumed..], spill)),
+            Err(e) => {
+                // As for a failed seal below: a sealed record spent its
+                // sequence number.
+                self.close(conn);
+                Err(e)
+            }
+        }
+    }
+
+    /// Queue a TLS send of `parts` unsealed, guards kept until their bytes
+    /// are sealed (`tls-direct-seal`). Refused as `send_inner` refuses.
+    #[cfg(tls_direct)]
+    pub(crate) fn send_plain_parts(
+        &mut self,
+        conn: ConnId,
+        parts: Vec<crate::tls::direct::PlainPart>,
+        id: crate::runtime::send_completion::SendId,
+    ) -> io::Result<()> {
+        let total: usize = parts.iter().map(|p| p.as_bytes().len()).sum();
+        let len = send_len(total)?;
+        let conn_state = self
+            .core
+            .connections
+            .get(conn.index)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "invalid connection"))?;
+        if conn_state.generation != conn.generation {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "stale connection",
+            ));
+        }
+        if let Some(e) = self.core.send_queues[conn.index as usize].closing_refusal() {
+            return Err(e);
+        }
+        if let Some(e) = crate::handler::write_shutdown_refusal(conn_state.write) {
+            return Err(e);
+        }
+        if self.backend_conns[conn.index as usize].close_notify_queued {
+            return Err(close_notify_sent_error());
+        }
+        if self.core.ticket_waiting {
+            return Err(ticket_waiting_error());
+        }
+        let idx = conn.index as usize;
+        self.queued_sends[idx].push_back(crate::backend::portable::driver::PendingSend::tls_plain(
+            crate::tls::direct::TlsPlain::data(parts),
+            Some((id, len)),
+            None,
+        ));
+        self.mark_send_dirty(idx);
+        Ok(())
+    }
+
+    /// Whether a TLS `send_parts` batch on `conn_index` is queued unsealed
+    /// with its guards kept (`send_plain_parts`): a TLS 1.3 connection with
+    /// a stream on the backend.
+    #[cfg(tls_direct)]
+    pub(crate) fn plain_parts_eligible(&self, conn_index: u32) -> bool {
+        if self.core.tls_table.is_null() || self.backend_conns[conn_index as usize].fd.is_none() {
+            return false;
+        }
+        // SAFETY: checked non-null above; the driver owns it for the life of
+        // this context.
+        let tls_table = unsafe { &*self.core.tls_table };
+        tls_table
+            .get(conn_index)
+            .is_some_and(crate::tls::direct::eligible)
+    }
 }
 
 impl<'a> DriverOps<'a> for DriverCtx<'a> {
@@ -568,9 +695,43 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         // TLS path: encrypt and push ciphertext into the pending send queue.
         let tls =
             !self.core.tls_table.is_null() && unsafe { (*self.core.tls_table).has(conn.index) };
+        // Sealed straight into the socket's send buffer, or queued unsealed
+        // behind an unsealed entry (`tls-direct-seal`).
+        #[cfg(tls_direct)]
+        let mut spill = None;
+        #[cfg(tls_direct)]
+        let data = if tls {
+            match self.send_direct(conn, data, id, len)? {
+                Direct::Settled => return Ok(()),
+                Direct::Rest(rest, s) => {
+                    spill = s;
+                    rest
+                }
+            }
+        } else {
+            data
+        };
         let bytes = if tls {
             let tls_table = unsafe { &mut *self.core.tls_table };
-            match crate::tls::backend_mio::encrypt_for_send_mio(tls_table, conn.index, data) {
+            #[cfg(tls_direct)]
+            let encrypted = if data.is_empty() {
+                Ok(spill.take().unwrap_or_default())
+            } else {
+                crate::tls::backend_mio::encrypt_for_send_mio(tls_table, conn.index, data).map(
+                    |bytes| match spill.take() {
+                        Some(mut s) => {
+                            s.extend_from_slice(&bytes);
+                            tls_table.recycle_cipher(bytes);
+                            s
+                        }
+                        None => bytes,
+                    },
+                )
+            };
+            #[cfg(not(tls_direct))]
+            let encrypted =
+                crate::tls::backend_mio::encrypt_for_send_mio(tls_table, conn.index, data);
+            match encrypted {
                 Ok(bytes) => bytes,
                 Err(e) => {
                     // The record layer is finished: a record rustls sealed
@@ -696,6 +857,23 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
                 ));
             }
         };
+
+        // Behind an unsealed entry (`tls-direct-seal`) the plaintext is
+        // queued unsealed too, with the permit, so its records follow.
+        #[cfg(tls_direct)]
+        if tls_bound.is_some() && self.queued_sends[idx].iter().any(|e| e.plain.is_some()) {
+            self.queued_sends[idx].push_back(
+                crate::backend::portable::driver::PendingSend::tls_plain(
+                    crate::tls::direct::TlsPlain::data(vec![crate::tls::direct::PlainPart::Owned(
+                        data.to_vec(),
+                    )]),
+                    Some((id, len)),
+                    Some(permit),
+                ),
+            );
+            self.mark_send_dirty(idx);
+            return Ok(());
+        }
 
         // TLS: encrypt first, then carry the id and permit on the ciphertext
         // entry. The permit was sized by the conservative bound above; once
@@ -1356,4 +1534,13 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         });
         self.submit_disk_io(crate::disk_io_pool::PoolSubsystem::Fs, work, false, key)
     }
+}
+
+/// What `DriverCtx::send_direct` left for the `Vec` path.
+#[cfg(tls_direct)]
+enum Direct<'d> {
+    /// Nothing: sealed, or queued unsealed.
+    Settled,
+    /// These bytes, after the spilled record if there is one.
+    Rest(&'d [u8], Option<Vec<u8>>),
 }

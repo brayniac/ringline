@@ -489,6 +489,12 @@ pub struct TlsTable {
     /// allocated.
     #[cfg_attr(has_io_uring, allow(dead_code))]
     write_buf: Vec<u8>,
+    /// Ciphertext buffers of the portable driver's completed sends, kept at
+    /// the length they were last written to, so that `encrypt_to_vec` can
+    /// reuse their initialized bytes without zero-filling them again
+    /// (`backend_mio::encrypt_for_send_mio`, `Driver::settle_entries`).
+    #[cfg_attr(has_io_uring, allow(dead_code))]
+    cipher_pool: Vec<Vec<u8>>,
     /// Free buffers for direct receives on the buffered engine, which reads
     /// ciphertext from a slice rather than receiving into its own buffer.
     /// One is taken per receive in flight and returned on its completion.
@@ -497,6 +503,30 @@ pub struct TlsTable {
 }
 
 impl TlsTable {
+    /// Buffers [`TlsTable::recycle_cipher`] keeps at most.
+    const CIPHER_POOL_MAX: usize = 64;
+    /// The largest buffer [`TlsTable::recycle_cipher`] keeps.
+    const CIPHER_POOL_MAX_CAPACITY: usize = 4 << 20;
+
+    /// Keep `buf`, a completed send's bytes, for a later
+    /// `encrypt_for_send_mio`. Its length is kept: those bytes are
+    /// initialized.
+    #[cfg_attr(has_io_uring, allow(dead_code))]
+    pub(crate) fn recycle_cipher(&mut self, buf: Vec<u8>) {
+        if buf.capacity() > 0
+            && buf.capacity() <= Self::CIPHER_POOL_MAX_CAPACITY
+            && self.cipher_pool.len() < Self::CIPHER_POOL_MAX
+        {
+            self.cipher_pool.push(buf);
+        }
+    }
+
+    /// A buffer from the pool, or a new one; its length is how many of its
+    /// bytes are initialized.
+    #[cfg_attr(has_io_uring, allow(dead_code))]
+    pub(crate) fn take_cipher(&mut self) -> Vec<u8> {
+        self.cipher_pool.pop().unwrap_or_default()
+    }
     /// Create a table with capacity for `max_connections`, able to serve a
     /// different server config per listener.
     ///
@@ -526,6 +556,7 @@ impl TlsTable {
             listener_configs,
             client_config,
             write_buf: Vec::new(),
+            cipher_pool: Vec::new(),
             #[cfg(feature = "tls-buffered")]
             recv_buffers: Vec::new(),
         }
@@ -676,6 +707,12 @@ impl TlsTable {
     #[cfg(test)]
     pub(crate) fn insert_for_test(&mut self, conn_index: u32, conn: TlsConn) {
         self.conns[conn_index as usize] = Some(conn);
+    }
+
+    /// The TLS connection at the given index.
+    #[cfg_attr(not(tls_direct), allow(dead_code))]
+    pub(crate) fn get(&self, conn_index: u32) -> Option<&TlsConn> {
+        self.conns[conn_index as usize].as_ref()
     }
 
     /// Get a mutable reference to the TLS connection at the given index.

@@ -228,6 +228,13 @@ pub(crate) enum SendSide {
     /// `Driver::connect_slots` holds at `slot` until the completion. No
     /// receive is armed and nothing is sent until it completes.
     Connect { slot: u32 },
+    /// A `Writable` with a minimum, waiting for room to seal the TLS entry
+    /// at the head of the queue into the socket's send buffer
+    /// (`tls-direct-seal`; `Driver::submit_direct`). Its completion marks
+    /// the connection for the pass that submits. A `writable` future does
+    /// not wait on it: with the entry queued, `sends_outstanding` holds, and
+    /// the future waits for the queue to drain.
+    Room,
 }
 
 /// Per-connection state of a stream registered with the worker's
@@ -275,6 +282,10 @@ pub(crate) struct BackendConn {
     /// A TLS connection's `ReadClosed` is in flight
     /// (`Driver::submit_read_closed`).
     pub(crate) read_closed_armed: bool,
+    /// The socket's send buffer size, read once for the direct TLS path
+    /// (`tls::direct::need`); 0 until then.
+    #[cfg(tls_direct)]
+    pub(crate) send_capacity: usize,
     /// A TLS connection's `ReadClosed` completed: the peer's FIN or reset
     /// has arrived. Its `Recv` is then armed after each completion, with no
     /// reader, until it reads the end (`Driver::tls_rearms`).
@@ -382,6 +393,12 @@ pub(crate) struct PendingSend {
     /// waited for room (`Driver::mark_stopped`), and its id went on
     /// `Driver::room_waited_sends`.
     pub(crate) waited_for_room: bool,
+    /// A TLS send not yet sealed (`tls-direct-seal`): sealed into the
+    /// socket's send buffer when it reaches the head of the queue
+    /// (`Driver::submit_direct`); `data` is empty. No entry behind it is
+    /// sealed before it, since rustls numbers records in seal order.
+    #[cfg(tls_direct)]
+    pub(crate) plain: Option<Box<crate::tls::direct::TlsPlain>>,
 }
 
 impl PendingSend {
@@ -393,6 +410,26 @@ impl PendingSend {
             send_id: None,
             permit: None,
             waited_for_room: false,
+            #[cfg(tls_direct)]
+            plain: None,
+        }
+    }
+
+    /// A TLS send to seal at the head of the queue, settling `send_id` once
+    /// all of it is sealed and committed.
+    #[cfg(tls_direct)]
+    pub(crate) fn tls_plain(
+        plain: crate::tls::direct::TlsPlain,
+        send_id: Option<(SendId, u32)>,
+        permit: Option<SlotReservation>,
+    ) -> Self {
+        Self {
+            data: Vec::new(),
+            offset: 0,
+            send_id,
+            permit,
+            waited_for_room: false,
+            plain: Some(Box::new(plain)),
         }
     }
 
@@ -405,6 +442,8 @@ impl PendingSend {
             send_id: Some((id, len)),
             permit: None,
             waited_for_room: false,
+            #[cfg(tls_direct)]
+            plain: None,
         }
     }
 
@@ -421,7 +460,28 @@ impl PendingSend {
             send_id: Some((id, len)),
             permit: Some(permit),
             waited_for_room: false,
+            #[cfg(tls_direct)]
+            plain: None,
         }
+    }
+}
+
+/// The worker's backend lending one socket's send buffer
+/// (`RingkernBackend::send_reserve`, `send_commit`).
+#[cfg(tls_direct)]
+pub(crate) struct BackendLender<'a> {
+    pub(crate) backend: &'a mut PortableBackend,
+    pub(crate) fd: BackendFd,
+}
+
+#[cfg(tls_direct)]
+impl crate::tls::direct::Lender for BackendLender<'_> {
+    fn reserve(&mut self, min: usize) -> io::Result<crate::tls::direct::Lent> {
+        self.backend.send_reserve(self.fd, min)
+    }
+
+    fn commit(&mut self, token: u64, n: usize) -> io::Result<usize> {
+        self.backend.send_commit(self.fd, token, n)
     }
 }
 
@@ -2269,6 +2329,20 @@ impl Driver {
             return false;
         };
         self.backend_conns[idx].close_notify_queued = true;
+        // Behind an entry not yet sealed, the alert is encoded when it
+        // reaches the head of the queue, after that entry's records.
+        #[cfg(tls_direct)]
+        if self.queued_sends[idx].iter().any(|e| e.plain.is_some()) {
+            self.queue_send(
+                idx,
+                PendingSend::tls_plain(crate::tls::direct::TlsPlain::CloseNotify, None, None),
+            );
+            let deadline = &mut self.send_queues[idx].close_notify_deadline;
+            if deadline.is_none() {
+                *deadline = Some(std::time::Instant::now() + crate::handler::CLOSE_NOTIFY_TIMEOUT);
+            }
+            return true;
+        }
         let Some(alert) = crate::tls::backend_mio::close_notify_mio(tls_table, conn_index) else {
             return false;
         };
@@ -2550,6 +2624,15 @@ impl Driver {
             return;
         }
 
+        #[cfg(tls_direct)]
+        if self.queued_sends[idx]
+            .front()
+            .is_some_and(|e| e.plain.is_some())
+        {
+            self.submit_direct(conn_index, fd);
+            return;
+        }
+
         let max_send_bytes = self.max_send_bytes;
         let queue = &mut self.queued_sends[idx];
         let mut entries = Vec::with_capacity(queue.len().min(MAX_SEND_IOVECS));
@@ -2558,6 +2641,11 @@ impl Driver {
         let mut partial = false;
         while let Some(front) = queue.front() {
             if iov.len() == MAX_SEND_IOVECS {
+                break;
+            }
+            // Not yet sealed: it goes after this operation completes.
+            #[cfg(tls_direct)]
+            if front.plain.is_some() {
                 break;
             }
             let rest = &front.data[front.offset..];
@@ -2654,6 +2742,103 @@ impl Driver {
         }
     }
 
+    /// Seal the TLS entry at the head of connection `conn_index`'s queue
+    /// into its socket's send buffer, reservation by reservation
+    /// (`tls::direct::seal_queued`), with no other send-side operation in
+    /// flight. A finished entry settles and the next one goes; with too
+    /// little room, a `Writable` with the minimum (`SendSide::Room`) waits
+    /// for it; a spilled record is queued in front as a plain send. An error
+    /// fails the connection's sends and closes it, under the rule
+    /// `DriverCtx::send_inner` states for a failed seal.
+    #[cfg(tls_direct)]
+    fn submit_direct(&mut self, conn_index: u32, fd: BackendFd) {
+        use crate::tls::direct::{Step, TlsPlain};
+        let idx = conn_index as usize;
+        // A loop, not a call back into `submit_sends` per entry: pipelined
+        // replies queue one entry each.
+        loop {
+            if self.backend_conns[idx].fd.is_none()
+                || self.backend_conns[idx].send != SendSide::Idle
+                || self.send_queues[idx].aborted
+            {
+                return;
+            }
+            let close_notify = match self.queued_sends[idx].front().map(|e| e.plain.as_deref()) {
+                Some(Some(TlsPlain::CloseNotify)) => true,
+                Some(Some(TlsPlain::Data { .. })) => false,
+                // Sealed bytes or nothing: the ordinary path, which does not
+                // come back here.
+                _ => {
+                    self.submit_sends(conn_index);
+                    return;
+                }
+            };
+            if close_notify {
+                self.queued_sends[idx].pop_front();
+                let alert = self
+                    .tls_table
+                    .as_mut()
+                    .and_then(|t| crate::tls::backend_mio::close_notify_mio(t, conn_index));
+                if let Some(alert) = alert {
+                    self.queued_sends[idx].push_front(PendingSend::plain(alert));
+                }
+                continue;
+            }
+            if self.backend_conns[idx].send_capacity == 0 {
+                self.backend_conns[idx].send_capacity = self.backend.send_capacity(fd);
+            }
+            let capacity = self.backend_conns[idx].send_capacity;
+            let step = {
+                let Some(tls_conn) = self.tls_table.as_mut().and_then(|t| t.get_mut(conn_index))
+                else {
+                    return;
+                };
+                let entry = self.queued_sends[idx].front_mut().expect("front exists");
+                let plain = entry.plain.as_deref_mut().expect("an unsealed entry");
+                let mut lender = BackendLender {
+                    backend: &mut self.backend,
+                    fd,
+                };
+                crate::tls::direct::seal_queued(tls_conn, plain, &mut lender, capacity)
+            };
+            match step {
+                Ok(Step::Done) => {
+                    let mut entry = self.queued_sends[idx].pop_front().expect("front exists");
+                    self.settle_entry(idx, &mut entry);
+                }
+                Ok(Step::NeedRoom(need)) => {
+                    let generation = self.connections.generation(conn_index);
+                    let user_data = encode_user_data(UD_WRITABLE, conn_index, generation);
+                    let min = u32::try_from(need).unwrap_or(u32::MAX);
+                    // SAFETY: the operation names no memory.
+                    match unsafe { self.backend.submit(Op::Writable { fd, min }, user_data) } {
+                        Ok(()) => self.backend_conns[idx].send = SendSide::Room,
+                        Err(e) => {
+                            debug_assert!(false, "Writable refused: {e}");
+                            log::warn!("connection {conn_index}: Writable refused: {e}");
+                            self.backend_conns[idx].send_failed = true;
+                            self.clear_pending_sends(idx, || clone_io_error(&e));
+                            self.close_connection(conn_index);
+                        }
+                    }
+                    return;
+                }
+                Ok(Step::Spill(bytes)) => {
+                    self.queued_sends[idx].push_front(PendingSend::plain(bytes));
+                }
+                Err(e) => {
+                    log::warn!(
+                        "connection {conn_index}: TLS seal into the send buffer failed: {e}"
+                    );
+                    self.backend_conns[idx].send_failed = true;
+                    self.clear_pending_sends(idx, || clone_io_error(&e));
+                    self.close_connection(conn_index);
+                    return;
+                }
+            }
+        }
+    }
+
     /// Submit a `ShutdownWrite` on backend connection `conn_index`, whose
     /// write half is marked `Shutdown`.
     fn submit_shutdown(&mut self, conn_index: u32, fd: BackendFd, generation: u32) {
@@ -2684,8 +2869,15 @@ impl Driver {
             self.queued_sends[idx].push_front(last);
         }
         // The first `settled` settled on progress completions.
-        for mut entry in entries.into_iter().skip(in_flight.settled) {
-            self.settle_entry(idx, &mut entry);
+        for (i, mut entry) in entries.into_iter().enumerate() {
+            if i >= in_flight.settled {
+                self.settle_entry(idx, &mut entry);
+            }
+            // The bytes are written: keep the buffer for the next seal
+            // (`TlsTable::recycle_cipher`).
+            if let Some(t) = self.tls_table.as_mut() {
+                t.recycle_cipher(std::mem::take(&mut entry.data));
+            }
         }
     }
 

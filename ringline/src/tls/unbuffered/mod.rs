@@ -1347,22 +1347,65 @@ pub(crate) fn encrypt_to_vec(
     plaintext: &[u8],
     out: &mut Vec<u8>,
 ) -> io::Result<()> {
+    let mut init = out.len();
+    encrypt_to_vec_reusing(tls_conn, plaintext, out, &mut init)
+}
+
+/// Make `out` `new_len` bytes long, zero-filling only bytes past `*init`,
+/// the length up to which `out`'s allocation is known to be initialized.
+///
+/// Sound because the bytes below `*init` were written before (a `u8` stays
+/// initialized after `truncate` or `clear`), and `*init` is at most the
+/// capacity: the caller lowers it to `out.len()` whenever the buffer is
+/// reallocated, which copies only `out.len()` bytes.
+fn grow_initialized(out: &mut Vec<u8>, init: &mut usize, new_len: usize) {
+    debug_assert!(*init <= out.capacity());
+    if new_len <= *init {
+        // SAFETY: `new_len` is at most `*init`, so at most the capacity, and
+        // every byte below `*init` is initialized (above).
+        unsafe { out.set_len(new_len) };
+    } else {
+        if out.len() < *init {
+            // SAFETY: as above, for `*init`.
+            unsafe { out.set_len(*init) };
+        }
+        out.resize(new_len, 0);
+        *init = new_len;
+    }
+}
+
+/// [`encrypt_to_vec`] into a reused buffer: `*init` says how many bytes of
+/// `out`'s allocation are initialized (from an earlier use; at least
+/// `out.len()`), and only destination bytes past it are zero-filled. Updated
+/// as `out` grows.
+#[cfg_attr(has_io_uring, allow(dead_code))]
+pub(crate) fn encrypt_to_vec_reusing(
+    tls_conn: &mut TlsConn,
+    plaintext: &[u8],
+    out: &mut Vec<u8>,
+    init: &mut usize,
+) -> io::Result<()> {
     let fragment_len = tls_conn.max_plaintext_per_record.max(1);
     let record_overhead = crate::tls::negotiated_record_overhead(&tls_conn.conn);
     let ciphertext_len = |len: usize| len + len.div_ceil(fragment_len) * record_overhead;
-    out.reserve(ciphertext_len(plaintext.len()) + 2 * QUEUED_RECORD_ROOM);
+    *init = (*init).max(out.len());
+    let want = ciphertext_len(plaintext.len()) + 2 * QUEUED_RECORD_ROOM;
+    if out.capacity() - out.len() < want {
+        // A reallocation copies only `out.len()` bytes.
+        *init = out.len();
+        out.reserve(want);
+    }
     let mut offset = 0;
     while offset < plaintext.len() {
         let rest = plaintext.len() - offset;
         let dst_len = ciphertext_len(rest) + QUEUED_RECORD_ROOM;
         let start = out.len();
         // rustls writes the whole `used_ct` prefix before anything reads it,
-        // and the tail is truncated away, so the zero-fill is not needed for
-        // correctness. It costs one pass over the ciphertext, on mio only;
-        // removing it needs `reserve` + `set_len` and a safety argument.
-        out.resize(start + dst_len, 0);
+        // and the tail is truncated away. Bytes initialized by an earlier
+        // use of the buffer are not zeroed again.
+        grow_initialized(out, init, start + dst_len);
         // Every exit below trims `out` back: on failure the caller must not be
-        // handed the zeroed scratch this resize appended.
+        // handed the scratch this appended.
         let (used_pt, used_ct) =
             match encrypt_chunk(tls_conn, &plaintext[offset..], &mut out[start..]) {
                 Ok(used) => used,

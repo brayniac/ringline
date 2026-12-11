@@ -1180,6 +1180,12 @@ mod tests {
         wakes: Vec<(RawFd, Option<(u64, u64)>)>,
         /// `(addr, len)` of each region registered.
         registered: Vec<(usize, usize)>,
+        /// What `send_reserve` answers: the reservation, or an errno.
+        #[cfg(feature = "tls-direct-seal")]
+        reserve: Option<Result<crate::sys::Ring2Reserve, i32>>,
+        /// `(sock_fd, token, n)` of each `send_commit`.
+        #[cfg(feature = "tls-direct-seal")]
+        commits: Vec<(RawFd, u64, usize)>,
     }
 
     thread_local! {
@@ -1266,6 +1272,22 @@ mod tests {
 
         fn takes(_fd: RawFd) -> bool {
             fake(|s| s.takes)
+        }
+
+        #[cfg(feature = "tls-direct-seal")]
+        fn send_reserve(
+            _fd: RawFd,
+            _sock_fd: RawFd,
+            _min: usize,
+        ) -> io::Result<crate::sys::Ring2Reserve> {
+            fake(|s| s.reserve.take().expect("a scripted reserve"))
+                .map_err(io::Error::from_raw_os_error)
+        }
+
+        #[cfg(feature = "tls-direct-seal")]
+        fn send_commit(_fd: RawFd, sock_fd: RawFd, token: u64, n: usize) -> io::Result<usize> {
+            fake(|s| s.commits.push((sock_fd, token, n)));
+            Ok(n)
         }
     }
 
@@ -1434,6 +1456,59 @@ mod tests {
         poll(&mut b);
         script(ring_ud(RING2_OP_POLL), -libc::ECANCELED, 0);
         assert_eq!(poll(&mut b), vec![c(2, -libc::ECANCELED)]);
+        finish(b);
+    }
+
+    /// `Writable`'s minimum goes in the `POLL`'s `len`.
+    #[test]
+    fn writable_passes_its_minimum_as_the_poll_len() {
+        let mut b = B::setup(&limits(16)).unwrap();
+        let fd = stream(&mut b);
+        // SAFETY: names no memory.
+        unsafe { b.submit(Op::Writable { fd, min: 16_448 }, 1).unwrap() };
+        assert!(poll(&mut b).is_empty());
+        let sqe = last_sqe(RING2_OP_POLL);
+        assert_eq!(sqe.len, 16_448);
+        script(sqe.user_data, RING2_POLLOUT as i32, 0);
+        assert_eq!(poll(&mut b), vec![c(1, 0)]);
+        finish(b);
+    }
+
+    /// A reservation passes through with its pieces and token; `EAGAIN`
+    /// and `EBUSY` are `WouldBlock`, which `tls::direct` waits on; other
+    /// errors pass through; a commit names the socket.
+    #[cfg(feature = "tls-direct-seal")]
+    #[test]
+    fn send_reserve_maps_eagain_and_ebusy_to_would_block() {
+        let mut b = B::setup(&limits(16)).unwrap();
+        let fd = stream(&mut b);
+        let r = crate::sys::Ring2Reserve {
+            ptr0: 0x1000,
+            len0: 100,
+            ptr1: 0x2000,
+            len1: 20,
+            token: 7,
+        };
+        fake(|s| s.reserve = Some(Ok(r)));
+        let lent = b.send_reserve(fd, 64).unwrap();
+        assert_eq!((lent.ptr0.addr(), lent.len0), (0x1000, 100));
+        assert_eq!((lent.ptr1.addr(), lent.len1), (0x2000, 20));
+        assert_eq!(lent.token, 7);
+        for errno in [libc::EAGAIN, libc::EBUSY] {
+            fake(|s| s.reserve = Some(Err(errno)));
+            let e = b.send_reserve(fd, 64).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "errno {errno}");
+        }
+        fake(|s| s.reserve = Some(Err(libc::EPIPE)));
+        assert_eq!(
+            b.send_reserve(fd, 64).unwrap_err().raw_os_error(),
+            Some(libc::EPIPE)
+        );
+        assert_eq!(b.send_commit(fd, 7, 90).unwrap(), 90);
+        let raw = b.socket_raw(fd).unwrap();
+        assert_eq!(fake(|s| s.commits.clone()), vec![(raw, 7, 90)]);
+        // A Unix stream answers `SO_SNDBUF` too.
+        assert!(b.send_capacity(fd) > 0);
         finish(b);
     }
 

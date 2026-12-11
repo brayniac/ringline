@@ -168,12 +168,18 @@ pub fn encrypt_for_send_mio(
 ) -> io::Result<Vec<u8>> {
     #[cfg(not(feature = "tls-buffered"))]
     {
+        let mut out = tls_table.take_cipher();
+        let mut init = out.len();
+        out.clear();
         let (conn_slot, _) = borrow_conn_and_buf(tls_table, conn_index);
-        let tls_conn = conn_slot.as_mut().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotConnected, "no TLS state for connection")
-        })?;
-        let mut out = Vec::new();
-        unbuffered::encrypt_to_vec(tls_conn, plaintext, &mut out)?;
+        let Some(tls_conn) = conn_slot.as_mut() else {
+            tls_table.recycle_cipher(out);
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "no TLS state for connection",
+            ));
+        };
+        unbuffered::encrypt_to_vec_reusing(tls_conn, plaintext, &mut out, &mut init)?;
         Ok(out)
     }
     #[cfg(feature = "tls-buffered")]

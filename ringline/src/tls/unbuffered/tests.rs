@@ -1821,3 +1821,30 @@ mod direct {
         );
     }
 }
+
+/// `encrypt_to_vec_reusing` does not zero-fill bytes a buffer's earlier use
+/// initialized, and its records still decrypt.
+#[test]
+fn a_reused_ciphertext_buffer_is_not_zeroed_again() {
+    let mut out = vec![0xAAu8; 4096];
+    let mut init = out.len();
+    out.clear();
+    super::grow_initialized(&mut out, &mut init, 1000);
+    assert!(
+        out.iter().all(|&b| b == 0xAA),
+        "bytes below init were zeroed"
+    );
+    assert_eq!(init, 4096);
+    super::grow_initialized(&mut out, &mut init, 5000);
+    assert!(out[..4096].iter().all(|&b| b == 0xAA));
+    assert!(out[4096..].iter().all(|&b| b == 0));
+    assert_eq!(init, 5000);
+
+    let (mut server, mut client) = handshaked_pair();
+    let plaintext: Vec<u8> = (0..40_000).map(|i| (i % 251) as u8).collect();
+    let mut buf = vec![0x55u8; 50_000];
+    let mut init = buf.len();
+    buf.clear();
+    super::encrypt_to_vec_reusing(&mut server, &plaintext, &mut buf, &mut init).expect("encrypt");
+    assert_eq!(decrypt_at(&mut client, &buf).expect("decrypt"), plaintext);
+}

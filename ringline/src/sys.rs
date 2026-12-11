@@ -449,6 +449,9 @@ pub(crate) unsafe fn ring2_register(fd: RawFd, addr: *mut u8, len: usize) -> io:
 #[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
+// Built only by `ring2_send_reserve` (`tls-direct-seal`); `Ring2Sys` names
+// it in every ringkern-backend build.
+#[cfg_attr(not(feature = "tls-direct-seal"), allow(dead_code))]
 pub(crate) struct Ring2Reserve {
     pub(crate) ptr0: u64,
     pub(crate) len0: u64,
@@ -456,6 +459,15 @@ pub(crate) struct Ring2Reserve {
     pub(crate) len1: u64,
     pub(crate) token: u64,
 }
+
+// Ringkern's `Ring2Reserve`.
+#[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
+const _: () = {
+    use std::mem::{offset_of, size_of};
+    assert!(size_of::<Ring2Reserve>() == 40);
+    assert!(offset_of!(Ring2Reserve, len1) == 24);
+    assert!(offset_of!(Ring2Reserve, token) == 32);
+};
 
 /// `sys_ring2_send_reserve`: lends socket `sock_fd`'s send buffer's free
 /// space if at least `min` bytes are free (`EAGAIN` otherwise). Until

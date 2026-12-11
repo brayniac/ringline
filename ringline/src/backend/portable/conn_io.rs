@@ -143,9 +143,13 @@ impl AsyncSendBuilder {
         try_with_state(|driver, executor| {
             let mut buf = Vec::new();
             let mut submitted = false;
+            #[cfg(tls_direct)]
+            let mut parts = Vec::new();
             f(MioSendBuilder {
                 buf: &mut buf,
                 submitted: &mut submitted,
+                #[cfg(tls_direct)]
+                parts: &mut parts,
             })?;
             if !submitted {
                 return Err(io::Error::new(
@@ -156,7 +160,15 @@ impl AsyncSendBuilder {
             let conn_index = self.token.index;
             let id = executor.register_send(conn_index);
             let mut ctx = send_ctx(driver, executor, conn_index);
-            if let Err(e) = ctx.send_awaited(self.token, &buf, id) {
+            #[cfg(tls_direct)]
+            let r = if ctx.plain_parts_eligible(conn_index) {
+                ctx.send_plain_parts(self.token, plain_parts(parts, buf), id)
+            } else {
+                ctx.send_awaited(self.token, &concat_parts(parts, buf), id)
+            };
+            #[cfg(not(tls_direct))]
+            let r = ctx.send_awaited(self.token, &buf, id);
+            if let Err(e) = r {
                 executor.withdraw_send(id);
                 return Err(e);
             }
@@ -186,6 +198,41 @@ impl AsyncSendBuilder {
     ) -> io::Result<(usize, SendCompletion)> {
         use crate::handler::SendPart;
         try_with_state(|driver, executor| {
+            // A TLS 1.3 batch keeps its guards until their bytes are sealed
+            // (`tls-direct-seal`).
+            #[cfg(tls_direct)]
+            {
+                let conn_index = self.token.index;
+                let ctx = send_ctx(driver, executor, conn_index);
+                if ctx.plain_parts_eligible(conn_index) {
+                    let consumed = parts.len();
+                    let plain: Vec<crate::tls::direct::PlainPart> = parts
+                        .into_iter()
+                        .map(|part| match part {
+                            SendPart::Copy(data) => {
+                                crate::tls::direct::PlainPart::Owned(data.to_vec())
+                            }
+                            SendPart::Guard(guard) => crate::tls::direct::PlainPart::Guard(guard),
+                        })
+                        .collect();
+                    if plain.iter().all(|p| p.as_bytes().is_empty()) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "empty send batch",
+                        ));
+                    }
+                    let id = executor.register_send(conn_index);
+                    let mut ctx = send_ctx(driver, executor, conn_index);
+                    if let Err(e) = ctx.send_plain_parts(self.token, plain, id) {
+                        executor.withdraw_send(id);
+                        return Err(e);
+                    }
+                    return Ok((
+                        consumed,
+                        SendCompletion::pending(conn_index, self.token.generation, id),
+                    ));
+                }
+            }
             let mut buf = Vec::new();
             let mut consumed = 0usize;
             for part in &parts {
@@ -234,6 +281,38 @@ pub struct MioSendBuilder<'a> {
     buf: &'a mut Vec<u8>,
     /// Set by a successful [`submit`](Self::submit); `build` sends only then.
     submitted: &'a mut bool,
+    /// With `tls-direct-seal`: the parts, guards kept, with `buf` holding
+    /// the copies since the last guard. `build` seals them unsealed on a
+    /// TLS 1.3 connection and concatenates them otherwise.
+    #[cfg(tls_direct)]
+    parts: &'a mut Vec<crate::tls::direct::PlainPart>,
+}
+
+/// The parts of a [`MioSendBuilder`] batch, with `tail` (copies after the
+/// last guard) as the last part.
+#[cfg(tls_direct)]
+fn plain_parts(
+    mut parts: Vec<crate::tls::direct::PlainPart>,
+    tail: Vec<u8>,
+) -> Vec<crate::tls::direct::PlainPart> {
+    if !tail.is_empty() {
+        parts.push(crate::tls::direct::PlainPart::Owned(tail));
+    }
+    parts
+}
+
+/// The bytes of a [`MioSendBuilder`] batch in one buffer.
+#[cfg(tls_direct)]
+fn concat_parts(parts: Vec<crate::tls::direct::PlainPart>, tail: Vec<u8>) -> Vec<u8> {
+    if parts.is_empty() {
+        return tail;
+    }
+    let mut buf = Vec::new();
+    for p in &parts {
+        buf.extend_from_slice(p.as_bytes());
+    }
+    buf.extend_from_slice(&tail);
+    buf
 }
 
 impl<'a> MioSendBuilder<'a> {
@@ -243,8 +322,21 @@ impl<'a> MioSendBuilder<'a> {
         self
     }
 
-    /// Add a guard part (copies the data on mio backend).
+    /// Add a guard part (copies the data on mio backend; with
+    /// `tls-direct-seal`, kept until its bytes are sealed on a TLS 1.3
+    /// connection).
     pub fn guard(self, guard: crate::guard::GuardBox) -> Self {
+        #[cfg(tls_direct)]
+        {
+            if !self.buf.is_empty() {
+                self.parts
+                    .push(crate::tls::direct::PlainPart::Owned(std::mem::take(
+                        self.buf,
+                    )));
+            }
+            self.parts.push(crate::tls::direct::PlainPart::Guard(guard));
+        }
+        #[cfg(not(tls_direct))]
         self.buf.extend_from_slice(guard.as_bytes());
         self
     }
@@ -252,7 +344,11 @@ impl<'a> MioSendBuilder<'a> {
     /// Submit the accumulated send: `build` sends it once the closure
     /// returns. A batch that carries no bytes is refused with `InvalidInput`.
     pub fn submit(self) -> io::Result<()> {
-        if self.buf.is_empty() {
+        #[cfg(tls_direct)]
+        let empty = self.buf.is_empty() && self.parts.iter().all(|p| p.as_bytes().is_empty());
+        #[cfg(not(tls_direct))]
+        let empty = self.buf.is_empty();
+        if empty {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "empty send batch",

@@ -1533,6 +1533,18 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// sends go, which waited behind the `Writable` (contract 3).
     fn complete_writable(&mut self, conn_index: u32, generation: u32, result: i32) {
         let idx = conn_index as usize;
+        // The wait for room of an unsealed TLS entry (`Driver::submit_direct`):
+        // seal again in the pass before the next wait. An error shows there,
+        // in the reserve.
+        if self.is_live(conn_index, generation)
+            && self.driver.backend_conns[idx].send == SendSide::Room
+        {
+            self.driver.backend_conns[idx].send = SendSide::Idle;
+            if result != -libc::ECANCELED && self.driver.sends_outstanding(idx) {
+                self.driver.mark_send_dirty(idx);
+            }
+            return;
+        }
         if !self.is_live(conn_index, generation)
             || self.driver.backend_conns[idx].send != SendSide::Writable
         {
