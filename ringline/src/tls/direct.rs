@@ -143,8 +143,9 @@ impl<L: Lender> Drop for Unwind<'_, L> {
 /// Why sealing into the send buffer stopped with an error.
 #[derive(Debug)]
 pub(crate) enum SealError {
-    /// The reserve failed, so nothing was sealed in it: the socket can no
-    /// longer send, and every record sealed before was committed.
+    /// The reserve failed (the socket can no longer send, or the ring could
+    /// not open a reservation), so nothing was sealed in it, and every
+    /// record sealed before was committed.
     Reserve(io::Error),
     /// The seal or the commit failed after the reserve: a record sealed in
     /// it may have spent its sequence number without being queued, so the

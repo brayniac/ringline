@@ -1582,10 +1582,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         for (conn_index, err) in events.drain(..) {
             match err {
                 Some(e) => self.fail_connection_on_send_error(conn_index, e),
-                None if !self.driver.sends_outstanding(conn_index as usize) => {
-                    self.wake_writable(conn_index);
-                }
-                None => {}
+                // Whatever went next: a `ShutdownWrite` the same pass
+                // submitted completes without a wake, and the future polls
+                // into the write half's refusal.
+                None => self.wake_writable(conn_index),
             }
         }
         // Keep the allocation; nothing above pushes an event.
