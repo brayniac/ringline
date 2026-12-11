@@ -6,7 +6,8 @@
 //! are written to the socket, so the peer reads the records in the order the
 //! driver committed them. A test can also hold every `Writable` the driver
 //! submits until it calls `MioBackend::release_writables`, as a ring2 POLL
-//! completes only when the room is there.
+//! completes only when the room is there, and read the timeout of each
+//! backend wait.
 
 use std::collections::VecDeque;
 use std::io;
@@ -58,6 +59,9 @@ pub(crate) struct TestLender {
     pub(crate) hold_writables: bool,
     /// Held `Writable`s: user data and minimum.
     pub(crate) held: Vec<(u64, u32)>,
+    /// The timeout of every `wait`, in order. Mio's readiness events can
+    /// end a wait early, so a test reads the timeout the driver asked for.
+    pub(crate) waits: Vec<Option<Duration>>,
     open: Option<Open>,
     next_token: u64,
 }
@@ -72,6 +76,7 @@ impl Default for TestLender {
             commits: Vec::new(),
             hold_writables: false,
             held: Vec::new(),
+            waits: Vec::new(),
             open: None,
             next_token: 1,
         }

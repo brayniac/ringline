@@ -1646,6 +1646,8 @@ impl CompletionBackend for MioBackend {
     /// every pass still polls on every other one.
     fn wait(&mut self, out: &mut Vec<Completion>, timeout: Option<Duration>) -> io::Result<()> {
         debug_assert!(!self.drained, "wait after drain (contract 8)");
+        #[cfg(all(test, tls_direct_host))]
+        self.lender.waits.push(timeout);
         self.advance_dirty();
         if !self.ready.is_empty() && !self.skipped_poll {
             self.skipped_poll = true;

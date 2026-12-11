@@ -6603,20 +6603,17 @@ mod tests {
 
         /// A send sealed in the pass before the backend's wait settles with no
         /// completion to end the wait: with the next send waiting for room on a
-        /// held `Writable`, the wait must not block, so the settled send's task runs
-        /// at once.
+        /// held `Writable`, the wait is asked for no time, so the settled send's
+        /// task runs at once. (Mio's readiness events can end a wait early, so
+        /// the test reads the timeout the wait was given.)
         ///
-        /// Red with `wait_for_io` keeping the caller's timeout while settled sends
-        /// are undelivered (the wait then runs its full 3 s).
+        /// Red with `wait_for_io` keeping the caller's timeout while settled
+        /// sends are undelivered.
         #[test]
         fn a_send_settled_in_the_seal_pass_does_not_wait_for_another_event() {
             let config = test_config();
             let (mut el, _wake) = test_loop(&config);
             let (ctx, mut client, mut peer) = direct_conn(&mut el);
-            // Let the registration's first readiness events pass.
-            for _ in 0..3 {
-                turn(&mut el, Duration::from_millis(5));
-            }
             let lender = &mut el.driver.backend.lender;
             lender.hold_writables = true;
             lender.script.push_back(Reserve::Lend(64 * 1024, 0));
@@ -6625,12 +6622,12 @@ mod tests {
             let first = send_task(&mut el, ctx, pattern(100));
             let second = send_task(&mut el, ctx, pattern(200));
 
-            let start = Instant::now();
+            el.driver.backend.lender.waits.clear();
             turn(&mut el, Duration::from_secs(3));
-            let took = start.elapsed();
-            assert!(
-                took < Duration::from_secs(1),
-                "the wait blocked for {took:?}"
+            assert_eq!(
+                el.driver.backend.lender.waits,
+                [Some(Duration::ZERO)],
+                "the wait after the seal pass"
             );
             assert_eq!(first.take(), Some(Ok(100)));
             assert!(second.get().is_none(), "the second send waits for room");
