@@ -1510,7 +1510,7 @@ mod direct {
     use super::{conn_pair, decrypt_at, handshake, queue_key_update_reply};
     use crate::accumulator::AccumulatorTable;
     use crate::tls::direct::{
-        Lender, Lent, PlainPart, Step, TlsPlain, need, seal_eager, seal_queued,
+        Lender, Lent, PlainPart, SealError, Step, TlsPlain, need, seal_eager, seal_queued,
     };
     use crate::tls::{DEFAULT_MAX_PLAINTEXT_PER_RECORD, TlsConn};
 
@@ -1530,6 +1530,9 @@ mod direct {
         mins: Vec<usize>,
         /// Bytes drained so far, in order: what the peer receives.
         wire: Vec<u8>,
+        /// Reserves that succeed before every later one fails with
+        /// `EPIPE`, as on a socket that can no longer send.
+        reserves_left: Option<usize>,
     }
 
     impl Fake {
@@ -1542,6 +1545,7 @@ mod direct {
                 next: 1,
                 mins: Vec::new(),
                 wire: Vec::new(),
+                reserves_left: None,
             }
         }
 
@@ -1579,6 +1583,11 @@ mod direct {
             let free = cap - self.len;
             if self.open.is_some() || free < min.min(cap) {
                 return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+            match &mut self.reserves_left {
+                Some(0) => return Err(io::Error::from_raw_os_error(libc::EPIPE)),
+                Some(n) => *n -= 1,
+                None => {}
             }
             if self.len == 0 {
                 self.read = 0;
@@ -1774,7 +1783,7 @@ mod direct {
             let second = pattern(40_000);
             let mut plain = TlsPlain::data(vec![PlainPart::Owned(second.clone())]);
             let step = seal_queued(&mut server, &mut plain, &mut fake, 0)
-                .unwrap_or_else(|e| panic!("room {room}: {e}"));
+                .unwrap_or_else(|e| panic!("room {room}: {e:?}"));
             assert!(matches!(step, Step::Done), "room {room}");
             fake.discard(1);
             fake.wire.clear();
@@ -1818,6 +1827,38 @@ mod direct {
             Step::Done
         ));
         assert_eq!(decrypt_at(&mut client, &wire).expect("decrypt"), data);
+    }
+
+    #[test]
+    fn a_failed_reserve_is_reported_as_one_after_the_committed_records() {
+        let (mut server, mut client) = conn_pair();
+        let mut accs = AccumulatorTable::new_with_max(4, 64 * 1024, 4 << 20);
+        handshake(&mut server, &mut client, &mut accs);
+        let cap = 64 * 1024;
+        let mut fake = Fake::new(cap);
+        fake.reserves_left = Some(1);
+        let data = pattern(3 * cap);
+        let mut plain = TlsPlain::data(vec![PlainPart::Owned(data.clone())]);
+        // One reservation fills the buffer; the next waits for room.
+        let step = seal_queued(&mut server, &mut plain, &mut fake, cap).expect("seal");
+        assert!(matches!(step, Step::NeedRoom(_)));
+        fake.drain_all();
+        let Err(err) = seal_queued(&mut server, &mut plain, &mut fake, cap) else {
+            panic!("the second reserve should fail");
+        };
+        let SealError::Reserve(e) = err else {
+            panic!("expected SealError::Reserve, got {err:?}");
+        };
+        assert_eq!(e.raw_os_error(), Some(libc::EPIPE));
+        // The records committed before decrypt: the failure spent nothing.
+        let got = decrypt_at(&mut client, &fake.wire).expect("decrypt");
+        assert!(!got.is_empty());
+        assert_eq!(got, data[..got.len()]);
+        // The eager path reports the same.
+        let Err(err) = seal_eager(&mut server, b"abc", &mut fake) else {
+            panic!("the reserve should fail");
+        };
+        assert!(matches!(err, SealError::Reserve(_)), "{err:?}");
     }
 
     #[test]

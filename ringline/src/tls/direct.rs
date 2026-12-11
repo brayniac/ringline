@@ -140,20 +140,32 @@ impl<L: Lender> Drop for Unwind<'_, L> {
     }
 }
 
+/// Why sealing into the send buffer stopped with an error.
+#[derive(Debug)]
+pub(crate) enum SealError {
+    /// The reserve failed, so nothing was sealed in it: the socket can no
+    /// longer send, and every record sealed before was committed.
+    Reserve(io::Error),
+    /// The seal or the commit failed after the reserve: a record sealed in
+    /// it may have spent its sequence number without being queued, so the
+    /// connection must close.
+    Sealed(io::Error),
+}
+
 /// One reservation of at least `min` bytes, sealed from `src` and committed
 /// before returning. `None` when the buffer lacks `min` bytes. A sealed
 /// record has spent a sequence number, so sealed bytes are always
-/// committed; an error after some were means the connection must close.
+/// committed.
 fn seal_once<L: Lender>(
     tls_conn: &mut TlsConn,
     src: &mut PlainCursor<'_>,
     lender: &mut L,
     min: usize,
-) -> io::Result<Option<LentSeal>> {
+) -> Result<Option<LentSeal>, SealError> {
     let lent = match lender.reserve(min) {
         Ok(lent) => lent,
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
-        Err(e) => return Err(e),
+        Err(e) => return Err(SealError::Reserve(e)),
     };
     let mut guard = Unwind {
         lender,
@@ -172,8 +184,8 @@ fn seal_once<L: Lender>(
     let (sealed, result) = seal_into_lent(tls_conn, src, p0, p1);
     guard.armed = false;
     let committed = guard.lender.commit(lent.token, sealed.committed);
-    result?;
-    committed?;
+    result.map_err(SealError::Sealed)?;
+    committed.map_err(SealError::Sealed)?;
     Ok(Some(sealed))
 }
 
@@ -196,7 +208,7 @@ pub(crate) fn seal_queued<L: Lender>(
     plain: &mut TlsPlain,
     lender: &mut L,
     capacity: usize,
-) -> io::Result<Step> {
+) -> Result<Step, SealError> {
     let TlsPlain::Data { parts, part, off } = plain else {
         return Ok(Step::Done);
     };
@@ -212,8 +224,9 @@ pub(crate) fn seal_queued<L: Lender>(
             Ok(Some(LentSeal {
                 spill: Some(spill), ..
             })) => break Ok(Step::Spill(spill)),
-            // Room for `need` and nothing sealed cannot happen; wait rather
-            // than spin if it does.
+            // Room for `need` and nothing sealed cannot happen. If it does,
+            // the `Writable` for `need` completes at once and the entry is
+            // sealed again after one round trip.
             Ok(Some(LentSeal { committed: 0, .. })) => break Ok(Step::NeedRoom(need)),
             Ok(Some(_)) => {}
             Err(e) => break Err(e),
@@ -233,7 +246,7 @@ pub(crate) fn seal_eager<L: Lender>(
     tls_conn: &mut TlsConn,
     data: &[u8],
     lender: &mut L,
-) -> io::Result<(usize, Option<Vec<u8>>)> {
+) -> Result<(usize, Option<Vec<u8>>), SealError> {
     if data.is_empty() {
         return Ok((0, None));
     }

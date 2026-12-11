@@ -519,6 +519,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// completions, and mark the sends that waited for room.
     fn wait_for_io(&mut self, timeout: Option<Duration>) -> Result<(), crate::error::Error> {
         self.driver.submit_dirty_sends();
+        // A send sealed into the send buffer settles here with no completion
+        // to end the wait, so the wait must not block before its task runs.
+        #[cfg(tls_direct)]
+        let timeout = if self.handle_direct_events() || !self.driver.settled_sends.is_empty() {
+            Some(Duration::ZERO)
+        } else {
+            timeout
+        };
         self.driver.arm_hangups();
         let mut submitted = std::mem::take(&mut self.driver.sends_submitted);
         let mut completions = std::mem::take(&mut self.completions);
@@ -1561,6 +1569,30 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         if self.driver.sends_outstanding(idx) {
             self.driver.mark_send_dirty(idx);
         }
+    }
+
+    /// Handle what `Driver::submit_direct` left on `direct_events`: wake the
+    /// `writable` future of a connection whose queue it emptied, and fail a
+    /// connection whose reserve failed as a failed `Send` fails it. Returns
+    /// whether there was anything.
+    #[cfg(tls_direct)]
+    fn handle_direct_events(&mut self) -> bool {
+        let mut events = std::mem::take(&mut self.driver.direct_events);
+        let any = !events.is_empty();
+        for (conn_index, err) in events.drain(..) {
+            match err {
+                Some(e) => self.fail_connection_on_send_error(conn_index, e),
+                None if !self.driver.sends_outstanding(conn_index as usize) => {
+                    self.wake_writable(conn_index);
+                }
+                None => {}
+            }
+        }
+        // Keep the allocation; nothing above pushes an event.
+        if self.driver.direct_events.is_empty() {
+            self.driver.direct_events = events;
+        }
+        any
     }
 
     /// Wake the task of a `writable` future waiting on `conn_index`, which

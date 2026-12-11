@@ -530,7 +530,10 @@ impl<'a> DriverCtx<'a> {
                 Ok(Direct::Settled)
             }
             Ok((consumed, spill)) => Ok(Direct::Rest(&data[consumed..], spill)),
-            Err(e) => {
+            // Nothing was sealed: the bytes take the copy path, whose `Send`
+            // fails on the socket as before.
+            Err(crate::tls::direct::SealError::Reserve(_)) => Ok(Direct::Rest(data, None)),
+            Err(crate::tls::direct::SealError::Sealed(e)) => {
                 // As for a failed seal below: a sealed record spent its
                 // sequence number.
                 self.close(conn);

@@ -834,6 +834,13 @@ pub(crate) struct Driver {
     /// executor's completion table before it next polls a task
     /// (`SendCompletion::waited_for_room`).
     pub(crate) room_waited_sends: Vec<SendId>,
+    /// What `submit_direct` left for the event loop, which handles it right
+    /// after `submit_dirty_sends` (`EventLoop::handle_direct_events`): a
+    /// connection whose queue it emptied (`None`; no `Send` completion
+    /// follows to wake a `writable` future), or one whose reserve failed
+    /// (`Some`, failed as a `Send` that failed).
+    #[cfg(tls_direct)]
+    pub(crate) direct_events: Vec<(u32, Option<io::Error>)>,
     /// Set whenever a copy-pool permit goes back to the pool, so the event
     /// loop can call `Executor::wake_send_capacity` once per iteration
     /// instead of once per released permit. The event loop clears it.
@@ -1495,6 +1502,8 @@ impl Driver {
             forward_hold_cap: config.forward_hold_cap,
             settled_sends: VecDeque::new(),
             room_waited_sends: Vec::new(),
+            #[cfg(tls_direct)]
+            direct_events: Vec::new(),
             capacity_released: false,
             track_room_waits: config.send_admission_order.lets_pass(),
             udp_sockets,
@@ -2747,12 +2756,13 @@ impl Driver {
     /// (`tls::direct::seal_queued`), with no other send-side operation in
     /// flight. A finished entry settles and the next one goes; with too
     /// little room, a `Writable` with the minimum (`SendSide::Room`) waits
-    /// for it; a spilled record is queued in front as a plain send. An error
-    /// fails the connection's sends and closes it, under the rule
-    /// `DriverCtx::send_inner` states for a failed seal.
+    /// for it; a spilled record is queued in front as a plain send. Emptying
+    /// the queue, or a failed reserve, is left on `direct_events`. An error
+    /// after a reserve fails the connection's sends and closes it, under the
+    /// rule `DriverCtx::send_inner` states for a failed seal.
     #[cfg(tls_direct)]
     fn submit_direct(&mut self, conn_index: u32, fd: BackendFd) {
-        use crate::tls::direct::{Step, TlsPlain};
+        use crate::tls::direct::{SealError, Step, TlsPlain};
         let idx = conn_index as usize;
         // A loop, not a call back into `submit_sends` per entry: pipelined
         // replies queue one entry each.
@@ -2805,6 +2815,9 @@ impl Driver {
                 Ok(Step::Done) => {
                     let mut entry = self.queued_sends[idx].pop_front().expect("front exists");
                     self.settle_entry(idx, &mut entry);
+                    if self.queued_sends[idx].is_empty() {
+                        self.direct_events.push((conn_index, None));
+                    }
                 }
                 Ok(Step::NeedRoom(need)) => {
                     let generation = self.connections.generation(conn_index);
@@ -2826,7 +2839,14 @@ impl Driver {
                 Ok(Step::Spill(bytes)) => {
                     self.queued_sends[idx].push_front(PendingSend::plain(bytes));
                 }
-                Err(e) => {
+                Err(SealError::Reserve(e)) => {
+                    // Nothing was sealed in it, so the TLS state is whole:
+                    // the event loop fails this as it fails a `Send`.
+                    self.backend_conns[idx].send_failed = true;
+                    self.direct_events.push((conn_index, Some(e)));
+                    return;
+                }
+                Err(SealError::Sealed(e)) => {
                     log::warn!(
                         "connection {conn_index}: TLS seal into the send buffer failed: {e}"
                     );
