@@ -13,6 +13,9 @@ registered pool requested, default ZeroCopyHeld limit.
   arms.py ARM_TOML --pilot [--dry-run]
       Two gate arms, c32 4 MiB 2048 slots: debian-13-7.4-rc with a huge-page
       pool, debian-13-7.3-mainline with a base-page pool.
+  arms.py ARM_TOML --gate --l3-groups 2 --context CTX [--dry-run]
+      One gate arm for the 2-L3-group rerun: c32 4 MiB 2048 slots,
+      debian-13-7.3-mainline, base pages.
   arms.py ARM_TOML --sweep IMAGE PAGES [--dry-run] [--json PATH]
       Cells, 4 reps, each rep shuffled on its own (seed 78):
         4 MiB, 2048 slots: c32 c32b c128
@@ -50,6 +53,9 @@ def arm(value, slots, name, image, pages, prefix="rl78"):
 if "--pilot" in sys.argv:
     out = [arm(4 * M, "2048", "c32", "debian-13-7.4-rc", "huge", "pilot-rl78"),
            arm(4 * M, "2048", "c32", "debian-13-7.3-mainline", "base", "pilot-rl78")]
+elif "--gate" in sys.argv:
+    # 2-L3-group rerun: one c32 arm, 4 MiB, 2048 slots, on the sweep's image.
+    out = [arm(4 * M, "2048", "c32", "debian-13-7.3-mainline", "base", "gate-rl78")]
 elif "--sweep" in sys.argv:
     i = sys.argv.index("--sweep")
     image, pages = sys.argv[i + 1], sys.argv[i + 2]
