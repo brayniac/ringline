@@ -519,6 +519,11 @@ impl TlsTable {
     /// initialized.
     #[cfg_attr(has_io_uring, allow(dead_code))]
     pub(crate) fn recycle_cipher(&mut self, buf: Vec<u8>) {
+        // `send-buffer-pool-off`: keep nothing; `take_cipher` then always
+        // returns a new buffer.
+        if cfg!(feature = "send-buffer-pool-off") {
+            return;
+        }
         if buf.capacity() > 0
             && buf.capacity() <= Self::CIPHER_POOL_MAX_CAPACITY
             && self.cipher_pool.len() < Self::CIPHER_POOL_MAX
@@ -952,6 +957,21 @@ mod tests {
                 .with_single_cert(vec![cert_der], key.into())
                 .unwrap(),
         )
+    }
+
+    /// A completed send's buffer is kept for the next seal, unless the
+    /// pool is off (`send-buffer-pool-off`).
+    #[test]
+    fn recycled_buffer_is_reused_unless_the_pool_is_off() {
+        let mut table = TlsTable::with_listener_configs(1, None, None, Vec::new());
+        table.recycle_cipher(vec![7u8; 100]);
+        let buf = table.take_cipher();
+        if cfg!(feature = "send-buffer-pool-off") {
+            assert_eq!(buf.capacity(), 0, "the pool kept a buffer");
+        } else {
+            assert_eq!(buf.len(), 100, "the pool did not keep the buffer");
+        }
+        assert_eq!(table.cipher_pool_bytes, 0);
     }
 
     // Engine selection happens once, in `create`, and follows the cargo

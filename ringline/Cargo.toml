@@ -45,6 +45,10 @@ tls-direct-seal = []
 # With `tls-direct-seal`: wait for room for one full record at a time
 # rather than for half the send buffer. For measurement.
 tls-direct-record-need = ["tls-direct-seal"]
+# For measurement: the portable driver keeps no completed send buffers
+# for reuse (`TlsTable::recycle_cipher` drops them), so every TLS seal
+# writes into a new, zero-filled `Vec`, as before the reuse was added.
+send-buffer-pool-off = []
 testing = []
 # Selects rustls' buffered API (`ServerConnection`/`ClientConnection`,
 # `writer()`/`write_tls()`) for the TLS record layer. Without it the
