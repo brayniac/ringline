@@ -31,6 +31,7 @@ profile = "0"            # 1: perf profile of the server (rack/server.sh); not f
 tail_sleep = "30"        # seconds the server job stays up after the barrier; 600 for profile=1
 zero_copy = "1"          # plaintext only: disk-tier GET values and memory-tier replies >= 64 KiB (tokio, tokio-pc and tokio-uring ignore it)
 workers = "4"
+l3_groups = "3"          # 3: workers, housekeeping and NIC queue IRQs on three L3 groups; 2: housekeeping and NIC queues share the second (rack/server.sh; RINGLINE-78 sweep uses 2)
 conns = "128"
 pipeline = "1"
 threads = "16"
@@ -96,7 +97,7 @@ export RUNTIME={runtime} POLLED={polled} TLS={tls} TIER={tier} VALUE={value} RAM
 export DISK_SIZE={disk_size} WORKERS={workers} ZERO_COPY={zero_copy} BUDGET_GB={budget_gb}
 export SEGMENT_SIZE={segment_size} HASH_POWER={hash_power} SEND_SLOTS={send_slots} EXP_TLS_ZC={exp_tls_zc} EXP_TLS_ZC_REGISTERED={exp_tls_zc_registered} EXP_TLS_ZC_POOL_PAGES={exp_tls_zc_pool_pages} EXP_TLS_ZC_POOL_LIMIT={exp_tls_zc_pool_limit} EXP_RUN_CAP={exp_run_cap} TLS_PROVIDER={tls_provider}
 export TLS_BUFFER_LIMIT={tls_buffer_limit}
-export SERVER_IP={server_ip} DONE_PORT={done_port} PROFILE={profile}
+export SERVER_IP={server_ip} DONE_PORT={done_port} PROFILE={profile} L3_GROUPS={l3_groups}
 echo "arm label={label}"
 bash ~/rack/server.sh
 '''

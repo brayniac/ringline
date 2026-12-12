@@ -25,6 +25,13 @@ ARM = sys.argv[1]
 dry = "--dry-run" in sys.argv
 GIB, M = 1 << 30, 1 << 20
 BINS, RACK = "bins-rl74.tgz", "rack-rl74.tgz"
+# --l3-groups 2: the rerun on a 2-L3-group server guest (hv02 resident on).
+# rack-rl78-2l3.tgz is rl74 786bdf3 plus only bakeoff 6610251's L3_GROUPS
+# placement; rack-45.tgz (6610251 itself) drops RINGLINE_EXP_RUN_CAP.
+L3 = sys.argv[sys.argv.index("--l3-groups") + 1] if "--l3-groups" in sys.argv else "3"
+if L3 == "2":
+    RACK = "rack-rl78-2l3.tgz"
+    CTX = sys.argv[sys.argv.index("--context") + 1] if "--context" in sys.argv else sys.exit("--l3-groups 2 needs --context NEW_CONTEXT")
 
 
 def arm(value, slots, name, image, pages, prefix="rl78"):
@@ -32,7 +39,7 @@ def arm(value, slots, name, image, pages, prefix="rl78"):
     reg = "0" if name.startswith("u") else "1"
     return {"tls": "1", "tier": "memory", "value": str(value), "keys": str(4 * GIB // value),
             "hash_power": "22", "ram": "48G", "zero_copy": "1", "polled": "0",
-            "rack": RACK, "bins": BINS, "server_image": image,
+            "rack": RACK, "bins": BINS, "server_image": image, "l3_groups": L3,
             "runtime": "ringline", "tls_provider": "aws-lc-rs", "send_slots": slots,
             "exp_tls_zc": "65536", "exp_tls_zc_registered": reg,
             "exp_tls_zc_pool_pages": pages, "exp_tls_zc_pool_limit": "",
