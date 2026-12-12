@@ -157,3 +157,48 @@ u pair keeps the kernel and turns registration off, so a difference
 between the c and u pairs is registration, and a difference between the u
 pair and RINGLINE-74's 7.1 cells (not interleaved, days apart) points to
 the kernel. No 7.1 arm runs in this submission.
+
+## Addendum, 2026-12-12: rerun on a 2-L3-group server guest
+
+Written before any arm of the rerun.
+
+The first sweep (context `01a26649-1445-7070-b8f4-43c3ec8eb3d2`,
+`submitted-rl78.txt`) is superseded and not reported. Seven of its arms
+ended `success`; from 2026-12-12 its server guests on hv02 had two L3
+groups, `[[0, 2, 4, 6], [8, 10, 12, 14]]`, because hv02's resident guest
+holds a third, and rack-rl74's server.sh refused the 3-group placement
+(`need 3 L3 groups`; 01a26699-2551, 01a26699-247a). The rest were
+cancelled, and so were two resubmits (01a268d5-94d6, 01a268d5-9818). Seven
+arms out of 32, spread over cells, do not give 4 per cell.
+
+What changes for the rerun, on the new context `ringline-78-run-cap-2l3`:
+
+- Placement. `l3_groups=2`: the 4 workers on the first L3 group as before
+  (expected `server 0,2,4,6`), housekeeping and the 3 NIC-queue IRQ CPUs
+  sharing the second (expected `housekeeping 8, nic queues 10,12,14`).
+  RINGLINE-74 and the first sweep had housekeeping and the NIC queues on
+  separate L3 groups, with 4 IRQ CPUs.
+- Rack scripts: `rack-rl78-2l3.tgz` (sha256
+  b17cad40fd212e2418ffe7ecc97e6b66861b4b2d47fe6e30b3ba00378c23e858), which
+  is bakeoff `rl78` 6ad346a: rl74 786bdf3 plus only the `L3_GROUPS`
+  placement of bakeoff 6610251 (server.sh). Bakeoff main's `rack-45.tgz`
+  (6610251) is not used: it no longer passes `RINGLINE_EXP_RUN_CAP` to the
+  server, so every c128 arm would run at cap 32.
+- `bins-rl74.tgz` and `certs.tgz` re-staged unchanged (same sha256 as
+  above). Image `debian-13-7.3-mainline`, base pages, as the pilot chose.
+- check.py also requires every `exp_run_cap=` in setup.log to equal the
+  label's cap and, with `--l3-groups 2`, the `placement: L3_GROUPS=2` line.
+  An arm that fails is INVALID and its cell is rerun.
+- One gate arm before the sweep: c32, 4 MiB, 2048 slots. It must show the
+  placement above, the `L3_GROUPS=2` line, `exp_run_cap=32`, and pass
+  check.py; otherwise no sweep is submitted.
+
+Comparability. Worker Mcyc/req and the worker CPUs' placement are as in
+RINGLINE-74, so worker figures compare with its 7.1 cells (with the kernel
+as a second difference, above). IRQ-CPU Mcyc/req and busy µs/req do not
+compare directly: the rerun has 3 IRQ CPUs, not 4, sharing an L3 group
+with housekeeping. Within the rerun all arms share the placement, so the
+c/u comparisons are unaffected.
+
+The prediction, the refutations and the decision rule above are
+unchanged.
