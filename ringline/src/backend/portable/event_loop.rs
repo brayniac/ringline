@@ -175,12 +175,16 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         blocking_rx: Option<crossbeam_channel::Receiver<crate::blocking::BlockingResponse>>,
         blocking_tx: Option<crossbeam_channel::Sender<crate::blocking::BlockingResponse>>,
         blocking_pool: Option<Arc<crate::blocking::BlockingPool>>,
-    ) -> io::Result<Self> {
+    ) -> Result<Self, crate::error::Error> {
         // Create per-worker disk I/O pool and channels if configured.
         // Each worker gets its own pool instance (lightweight — just thread
         // handles) and its own channel pair. This avoids changing the
         // launch_inner / worker_fn signature.
-        let (disk_io_rx, disk_io_tx, disk_io_pool) = if config.disk_io_threads > 0
+        // Under `uring_engine_only`, `UringBackend` runs all fs and direct I/O
+        // operations on the ring (`Caps::FILE_OPS | Caps::FS_META`), so no
+        // `rl-disk-*` threads are spawned.
+        let (disk_io_rx, disk_io_tx, disk_io_pool) = if !cfg!(uring_engine_only)
+            && config.disk_io_threads > 0
             && (config.fs.is_some() || config.direct_io.is_some())
         {
             let pool = Arc::new(crate::disk_io_pool::DiskIoPool::start(
@@ -315,7 +319,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // event, and a released timer no longer sets the timeout.
             crate::fs::release_orphans(&mut self.driver, &mut self.executor);
             self.executor.collect_wakeups();
-            let timeout = if self.executor.ready_queue.is_empty() {
+            let timeout = if self.executor.ready_queue.is_empty() && !self.has_ready_pending_close()
+            {
                 self.compute_poll_timeout()
             } else {
                 Some(Duration::ZERO)
@@ -912,7 +917,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             }
         }
         for (kind, file_index, fd) in opened_files {
-            self.driver.offer_file_to_backend(kind, file_index, &fd);
+            let _ = self.driver.offer_file_to_backend(kind, file_index, &fd);
         }
         self.send_released_fsyncs(released);
 
@@ -1158,6 +1163,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         let idx = conn_index as usize;
         let received = result as usize;
         metrics::BYTES.add(metrics::bytes::RECEIVED, received as u64);
+        metrics::RECV_DIRECT.add(metrics::recv_direct::BYTES, received as u64);
         // The feed's plaintext is recorded as the growth of `recv_buffered`,
         // before `apply_tls_recv_result` moves any of it to a forward.
         let buffered_before_feed = self.driver.arrival_feed_start(conn_index);
@@ -1618,6 +1624,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         if !self.is_live(conn_index, generation)
             || self.driver.backend_conns[idx].arm != (RecvArm::Recv { slot })
         {
+            metrics::RECV_DIRECT.increment(metrics::recv_direct::STALE);
             // The connection closed while the receive was in flight; its
             // `Close` cancelled it, or its `CloseDrain` waited for it. A TLS
             // receive's buffer is its own, or the allocation
@@ -1646,6 +1653,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         let received = result.max(0) as usize;
         if received > 0 {
             metrics::BYTES.add(metrics::bytes::RECEIVED, received as u64);
+            metrics::RECV_DIRECT.add(metrics::recv_direct::BYTES, received as u64);
             // Before the bytes join the accumulator, while `recv_buffered`
             // counts only the bytes the buffer held before.
             self.driver.record_arrival(conn_index, received);
@@ -1720,9 +1728,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 // it reads to the end with no reader (`tls_rearms`).
                 self.executor.recv_waiters[idx] || forwarding || self.driver.tls_rearms(conn_index)
             }
-            0 => true,
+            0 => {
+                metrics::RECV_DIRECT.increment(metrics::recv_direct::HANGUP);
+                true
+            }
             e if e == -libc::ECANCELED => false,
             e => {
+                metrics::RECV_DIRECT.increment(metrics::recv_direct::HANGUP);
                 self.fail_read(conn_index, -e);
                 false
             }
@@ -2167,15 +2179,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 });
                 let key = meta.key;
                 meta.reclaim();
-                let (files, fds) = match kind {
-                    crate::fs::FileKind::Fs => (&mut self.driver.fs_files, &mut self.driver.fs_fds),
-                    crate::fs::FileKind::DirectIo => (
-                        &mut self.driver.direct_io_files,
-                        &mut self.driver.direct_io_fds,
-                    ),
-                };
                 if self.executor.take_abandoned_open(key) {
                     drop(opened);
+                    let files = match kind {
+                        crate::fs::FileKind::Fs => &mut self.driver.fs_files,
+                        crate::fs::FileKind::DirectIo => &mut self.driver.direct_io_files,
+                    };
                     if let Some(files) = files {
                         files.release(file_index);
                     }
@@ -2183,12 +2192,31 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 }
                 if let Some(opened) = opened {
                     let fd = std::sync::Arc::new(opened);
-                    fds[file_index as usize] = Some(std::sync::Arc::clone(&fd));
-                    if self.driver.backend_files {
-                        self.driver.offer_file_to_backend(kind, file_index, &fd);
+                    if self.driver.backend_files
+                        && let Err(err) = self.driver.offer_file_to_backend(kind, file_index, &fd)
+                    {
+                        let files = match kind {
+                            crate::fs::FileKind::Fs => &mut self.driver.fs_files,
+                            crate::fs::FileKind::DirectIo => &mut self.driver.direct_io_files,
+                        };
+                        if let Some(files) = files {
+                            files.release(file_index);
+                        }
+                        let errno = err.raw_os_error().unwrap_or(libc::EIO);
+                        self.executor.wake_disk_io(key, -errno);
+                        return;
                     }
+                    let fds = match kind {
+                        crate::fs::FileKind::Fs => &mut self.driver.fs_fds,
+                        crate::fs::FileKind::DirectIo => &mut self.driver.direct_io_fds,
+                    };
+                    fds[file_index as usize] = Some(fd);
                     self.executor.wake_disk_io(key, 0);
                 } else {
+                    let files = match kind {
+                        crate::fs::FileKind::Fs => &mut self.driver.fs_files,
+                        crate::fs::FileKind::DirectIo => &mut self.driver.direct_io_files,
+                    };
                     if let Some(files) = files {
                         files.release(file_index);
                     }
@@ -2239,6 +2267,29 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.poll_ready_tasks();
         }
         self.drain_pending_closes();
+    }
+
+    /// Whether `pending_closes` holds a connection that `drain_pending_closes`
+    /// can advance now (finalize or queue a close_notify) without waiting for
+    /// sends.
+    ///
+    /// `fire_deadlines` (handshake timeouts) and `release_orphans` at the top
+    /// of the iteration can push to `pending_closes`, or a close deadline can
+    /// pass, before `wait_for_io`. With `tick_timeout_us(0)`, blocking in
+    /// `wait_for_io(None)` would hold that close until an unrelated event.
+    fn has_ready_pending_close(&self) -> bool {
+        if self.driver.pending_closes.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        self.driver.pending_closes.iter().any(|&conn_index| {
+            let idx = conn_index as usize;
+            let sq = &self.driver.send_queues[idx];
+            !self.driver.close_waits_for_sends(idx)
+                || sq.aborted
+                || sq.close_notify_deadline.is_some_and(|d| now >= d)
+                || !self.driver.has_stream(idx)
+        })
     }
 
     /// Finish teardown for connections whose close was requested, once
