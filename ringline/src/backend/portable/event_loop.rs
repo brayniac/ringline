@@ -319,13 +319,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // event, and a released timer no longer sets the timeout.
             crate::fs::release_orphans(&mut self.driver, &mut self.executor);
             self.executor.collect_wakeups();
-            let timeout = if self.executor.ready_queue.is_empty() && !self.has_ready_pending_close()
-            {
-                self.compute_poll_timeout()
-            } else {
-                Some(Duration::ZERO)
-            };
-            let timeout = self.arm_deferred_recvs_before_wait(timeout);
+            let timeout = self.poll_timeout_before_wait();
 
             // 3. and 4. Submit queued sends, wait for completions and for
             // the events of the driver's own sources, and handle them. The
@@ -2267,6 +2261,19 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.poll_ready_tasks();
         }
         self.drain_pending_closes();
+    }
+
+    /// Compute the wait timeout at step 2 of `run()`: zero when tasks are
+    /// runnable or a `pending_closes` entry can finalize now (for example,
+    /// after `release_orphans` queued a close), otherwise the nearest
+    /// deadline or tick, adjusted for deferred receives.
+    fn poll_timeout_before_wait(&mut self) -> Option<Duration> {
+        let timeout = if self.executor.ready_queue.is_empty() && !self.has_ready_pending_close() {
+            self.compute_poll_timeout()
+        } else {
+            Some(Duration::ZERO)
+        };
+        self.arm_deferred_recvs_before_wait(timeout)
     }
 
     /// Whether `pending_closes` holds a connection that `drain_pending_closes`
@@ -7165,6 +7172,74 @@ mod tests {
         el.driver.close_connection(conn.index);
         let bound = el.compute_poll_timeout().expect("the close deadline");
         assert!(bound <= crate::handler::CLOSE_NOTIFY_TIMEOUT, "{bound:?}");
+    }
+
+    /// When `release_orphans` closes an idle connection into `pending_closes`
+    /// with `tick_timeout_us(0)`, `poll_timeout_before_wait` returns
+    /// `Some(Duration::ZERO)` so `wait_for_io` does not block before
+    /// `finalize_closes` submits its `Close`; a connection waiting on queued
+    /// sends does not force a zero timeout.
+    #[test]
+    fn orphan_close_bounds_wait_to_zero_without_a_tick_while_draining_sends_wait() {
+        let mut config = test_config();
+        config.tick_timeout_us = 0;
+        let (mut el, _wake) = test_loop(&config);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("address");
+
+        let connect_established = |el: &mut AsyncEventLoop<NoopHandler>| {
+            let conn = el
+                .driver
+                .make_ctx()
+                .start_connect(addr, None)
+                .expect("connect");
+            let peer = listener.accept().expect("accept");
+            pump_until(el, |el| {
+                el.driver
+                    .connections
+                    .get(conn.index)
+                    .is_some_and(|c| c.established)
+            });
+            el.executor.ready_queue.clear();
+            (conn, peer)
+        };
+
+        let (conn1, _peer1) = connect_established(&mut el);
+        el.driver.recv_half_taken[conn1.index as usize] = true;
+        el.driver.send_half_taken[conn1.index as usize] = true;
+        assert_eq!(el.poll_timeout_before_wait(), None);
+
+        // Drop outside any task poll: queues into `defer_release`, then
+        // `release_orphans` pushes `conn1` onto `pending_closes`.
+        drop(crate::Connection::for_accept(ConnCtx::new(
+            conn1.index,
+            conn1.generation,
+        )));
+        crate::fs::release_orphans(&mut el.driver, &mut el.executor);
+        assert!(el.driver.pending_closes.contains(&conn1.index));
+        assert_eq!(
+            el.poll_timeout_before_wait(),
+            Some(Duration::ZERO),
+            "ready orphan close must not block wait_for_io(None)"
+        );
+
+        // Once finalized, the wait is unbounded again.
+        el.finalize_closes();
+        assert!(!el.driver.pending_closes.contains(&conn1.index));
+        assert_eq!(el.poll_timeout_before_wait(), None);
+
+        // A connection in `pending_closes` that still has queued sends must
+        // NOT force a zero timeout (no busy-spin while sends drain).
+        let (conn2, _peer2) = connect_established(&mut el);
+        el.driver
+            .queue_send(conn2.index as usize, PendingSend::plain(vec![0u8; 64]));
+        el.driver.close_connection(conn2.index);
+        assert!(el.driver.pending_closes.contains(&conn2.index));
+        assert_eq!(
+            el.poll_timeout_before_wait(),
+            None,
+            "close waiting on queued sends must not busy-spin"
+        );
     }
 
     /// When a connect with the earliest deadline completes, the next pass's
