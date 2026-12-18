@@ -210,7 +210,7 @@ const KERNEL_FLOOR_DOCS: &[(&str, &str)] = &[
         "The {floor} requirement comes from",
     ),
     ("CLAUDE.md", "the host kernel is ≥ {floor}"),
-    ("CLAUDE.md", "the production path. Linux {floor}+"),
+    ("CLAUDE.md", "`--cfg ringline_uring_driver`, deprecated. Linux {floor}+"),
     (
         "ringline/src/lib.rs",
         "kernel is {floor}+ gets the io_uring backend",
