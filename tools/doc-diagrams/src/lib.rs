@@ -210,12 +210,15 @@ const KERNEL_FLOOR_DOCS: &[(&str, &str)] = &[
         "The {floor} requirement comes from",
     ),
     ("CLAUDE.md", "the host kernel is ≥ {floor}"),
-    ("CLAUDE.md", "`--cfg ringline_uring_driver`, deprecated. Linux {floor}+"),
+    (
+        "CLAUDE.md",
+        "`--cfg ringline_uring_driver`, deprecated. Linux {floor}+",
+    ),
     (
         "ringline/src/lib.rs",
-        "kernel is {floor}+ gets the io_uring backend",
+        "kernel is {floor}+ gets an io_uring build",
     ),
-    ("ringline/src/lib.rs", "io_uring backend: Linux {floor}+"),
+    ("ringline/src/lib.rs", "io_uring builds: Linux {floor}+"),
 ];
 
 pub fn workspace_root() -> PathBuf {

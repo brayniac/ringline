@@ -165,8 +165,9 @@ fn burn_for(data_len: usize) {
 }
 
 /// Which accept path the echo arm runs, so a pool-vs-merged A/B does not need
-/// two builds. Mirrors `ringline::AcceptMode`; `Merged` is io_uring only and is
-/// ignored on a mio build.
+/// two builds. Mirrors `ringline::AcceptMode`; `Merged` takes effect only on
+/// ringline's io_uring driver (`--print-backend` reports `io_uring`) and is
+/// ignored, running pool mode, on the default Linux build and on mio.
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum AcceptModeArg {
     /// One acceptor thread per listener, explicit round-robin placement.
@@ -288,8 +289,9 @@ struct Args {
     #[arg(long, value_enum)]
     echo_mode: Option<EchoMode>,
 
-    /// (ringline only) Which accept path the echo arm runs. `merged` is
-    /// io_uring only and is ignored on a mio build.
+    /// (ringline only) Which accept path the echo arm runs. `merged` takes
+    /// effect only on ringline's io_uring driver; elsewhere it runs pool
+    /// mode, and the server says so on stderr.
     #[arg(long, value_enum, default_value_t = AcceptModeArg::Pool)]
     accept_mode: AcceptModeArg,
 
@@ -921,6 +923,12 @@ fn run_ringline(cfg: EchoCfg) {
         sqpoll,
         region,
     } = cfg;
+    if accept_mode == AcceptModeArg::Merged && !cfg!(has_io_uring) {
+        eprintln!(
+            "bench-server: --accept-mode merged takes effect only on ringline's io_uring \
+             driver; this build ({RINGLINE_BACKEND}) runs pool mode"
+        );
+    }
     if let Some(r) = region {
         let refuse = |why: &str| {
             eprintln!("bench-server: --registered-region {why}");

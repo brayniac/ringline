@@ -68,7 +68,7 @@ within 30 s of the call, so a stuck handler fails the test instead of hanging
 
 ## Platform & Backend Matrix
 
-Ringline has two backends selected at **compile time**: io_uring when target is Linux AND the `force-mio` feature is off AND the host kernel is ≥ 6.8, mio otherwise. Launch refuses a running kernel below 6.8 with `Error::RingSetup` (`backend::uring::launch::check_kernel_floor`), since a binary built on a 6.8 host can run on an older kernel. There is no runtime backend selection (it would fight the `CURRENT_DRIVER` raw-pointer thread-local design). On io_uring, `build.rs` emits `uring_engine_only` and `uring_engine` by default: the portable driver runs on `UringBackend` (`ringline/src/backend/portable/uring.rs`) over the io_uring driver's `Ring` and engine, and the io_uring driver is not compiled. `RUSTFLAGS="--cfg ringline_uring_driver"`, or `RINGLINE_STUB_ENGINE=1`, makes it emit `has_io_uring` in place of `uring_engine_only`, building the io_uring driver (`backend/uring/`), which is deprecated and kept for one release. `--cfg ringline_uring_backend`, which selected the portable driver while that build was opt-in, is accepted and changes nothing. `ringline-bench/build.rs` makes the same choice, and `bench-server --print-backend` names the driver: `portable-io_uring`, `io_uring` (the io_uring driver) or `mio`. `ringline::backend()` returns `Backend::IoUring` for both io_uring builds.
+Ringline has two backends selected at **compile time**: an io_uring build when target is Linux AND the `force-mio` feature is off AND the host kernel is ≥ 6.8, mio otherwise. Launch refuses a running kernel below 6.8 with `Error::RingSetup` (`backend::uring::launch::check_kernel_floor`), since a binary built on a 6.8 host can run on an older kernel. There is no runtime backend selection (it would fight the `CURRENT_DRIVER` raw-pointer thread-local design). For an io_uring build, `build.rs` emits `uring_engine_only` and `uring_engine` by default: the portable driver runs on `UringBackend` (`ringline/src/backend/portable/uring.rs`) over the io_uring driver's `Ring` and engine, and the io_uring driver is not compiled. `RUSTFLAGS="--cfg ringline_uring_driver"`, or `RINGLINE_STUB_ENGINE=1`, makes it emit `has_io_uring` in place of `uring_engine_only`, building the io_uring driver (`backend/uring/`), which is deprecated and kept for one release. `--cfg ringline_uring_backend`, which selected the portable driver while that build was opt-in, is accepted and changes nothing. `ringline-bench/build.rs` makes the same choice, and `bench-server --print-backend` names the driver: `portable-io_uring`, `io_uring` (the io_uring driver) or `mio`. `ringline::backend()` returns `Backend::IoUring` for both io_uring builds.
 
 In reference docs (rustdoc, CLAUDE.md, `docs/*.md` outside `docs/journal/`), "on io_uring", "the io_uring backend" and "io_uring only" mean the io_uring driver (`backend/uring/`, `--cfg ringline_uring_driver`); a statement made for it says nothing about the `uring_engine_only` build, the default Linux build. "On mio" and "the mio backend" mean the portable driver (`backend/portable/`), in the `uring_engine_only` build too, where it runs on io_uring. A statement that holds only on `MioBackend` (mio's readiness polling, the system calls `mio.rs` makes, the disk-I/O pool running file reads and writes) names the `uring_engine_only` build as an exception or describes it separately, and so does a statement that does not hold on the Ringkern build (Hermit with `ringkern-backend`, where the portable driver runs on `RingkernBackend`). The ringline crate docs (`lib.rs`, "Platform") give the same definition. These definitions predate the default change, which is why "on mio" covers the default Linux build; they change when the io_uring driver is removed.
 
@@ -105,9 +105,12 @@ Establish kernel behaviour by running it, or from what a man page or other kerne
 
 macOS cannot type-check the io_uring path at all, so it has to be built on Linux
 — and that means **a SystemsLab experiment, never a direct login to a rig host.**
-`experiments/accept-mode-ab-build.toml` is the pattern to copy: an `anvil-vm`
-step on a `validation`-tagged agent that clones the branch into an ephemeral VM
-and builds there.
+`experiments/uring-backend-verify.toml` is the pattern to copy: an `anvil-vm`
+step on a `validation`-tagged agent that clones the base commit into an
+ephemeral VM, applies the branch's diff and builds and tests there, checking
+`bench-server --print-backend` first. Older specs that check for `io_uring`
+expect the io_uring driver and stop on a default build; pass
+`--cfg ringline_uring_driver` to them or update the check.
 
 **Do not `ssh`/`rsync`/`scp` to hv01, hv02, delta, the pis, or any other host in
 the rig, for builds or for anything else.** Those machines are SystemsLab agents;

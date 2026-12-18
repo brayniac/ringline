@@ -127,20 +127,21 @@
 //! Requires a 64-bit target.
 //!
 //! The backend is selected at build time by `build.rs`: a Linux host whose
-//! kernel is 6.8+ gets the io_uring backend, everything else gets mio.
+//! kernel is 6.8+ gets an io_uring build, everything else gets mio.
+//! [`backend`] returns `Backend::IoUring` for an io_uring build.
 //!
-//! io_uring backend: Linux 6.8+. Launch fails with [`Error::RingSetup`] when
+//! io_uring builds: Linux 6.8+. Launch fails with [`Error::RingSetup`] when
 //! the running kernel is older than 6.8, or when the kernel or a seccomp
 //! profile refuses `io_uring_setup(2)`, naming the cause (for example the
-//! `kernel.io_uring_disabled` sysctl). By default it runs the portable driver
-//! on io_uring, through the completion backend `UringBackend`; this
-//! documentation calls that build the `uring_engine_only` build, after the
-//! cfg `build.rs` emits for it. [`backend`] returns `Backend::IoUring`.
+//! `kernel.io_uring_disabled` sysctl). By default the build runs the portable
+//! driver on io_uring, through the completion backend `UringBackend`; this
+//! documentation calls it the `uring_engine_only` build, after the cfg
+//! `build.rs` emits for it.
 //!
 //! On a Linux 6.8+ host, `RUSTFLAGS="--cfg ringline_uring_driver"` builds the
 //! io_uring driver, the default Linux build through 0.6, in place of
 //! the portable driver. It is deprecated and will be removed in a later
-//! release. [`backend`] returns `Backend::IoUring` for it too. It requires
+//! release. It requires
 //! io_uring with multishot recv, ring-provided buffers, SendMsgZc, fixed file
 //! table support, setsockopt on a fixed file, and fixed-fd install. Merged
 //! accept and per-worker accept steering (`unstable-accept`) take effect only

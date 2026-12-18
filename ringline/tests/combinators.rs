@@ -1495,7 +1495,7 @@ fn udp_recv_batch_timed_completes_in_futures_unordered() {
     udp_in_unordered::<UDP_RECV_BATCH_TIMED>();
 }
 
-// `Child::wait` runs on io_uring (default driver and `uring_engine_only`).
+// `Child::wait` runs on io_uring (the io_uring driver and `uring_engine_only`).
 #[cfg(any(has_io_uring, uring_engine_only))]
 #[test]
 fn process_spawn_and_wait_complete_in_futures_unordered() {

@@ -9,8 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- In the opt-in portable-driver build on io_uring
-  (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+), a plaintext
+- In the default Linux build (the portable driver on io_uring, Linux
+  6.8+), a plaintext
   `SendHalf::send` (and `Connection::send`, `ConnStream`'s `poll_write`, and
   the copy path of `forward_recv_buf`) copies into send-pool slots, as on the
   io_uring driver. It is refused with `Other` ("send copy pool exhausted")
@@ -21,8 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   wait for capacity, or raise `send_pool`. `MioBackend` builds keep a heap
   buffer per send.
 
-- In the opt-in portable-driver build on io_uring
-  (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+),
+- In the default Linux build (the portable driver on io_uring, Linux
+  6.8+),
   `SendHalf::forward_recv_buf` of a reader's whole accumulator, called inside
   that connection's `with_data`, `with_data_result` or `try_with_data`
   closure, detaches the accumulator and sends it under a guard instead of
@@ -34,8 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `zero_copy_hold_cap`. mio builds still copy, and the cap still applies there
   only to `forward_to_conn` sinks.
 
-- On the portable driver (mio on macOS and Linux, and the opt-in
-  `ringline_uring_backend` build on io_uring), `connect_unix` and (on Linux)
+- On the portable driver (mio on macOS and Linux, and the default
+  Linux build, where it runs on io_uring), `connect_unix` and (on Linux)
   `connect_unix_abstract` now work, reporting
   `PeerAddr::Unix(path)` for filesystem paths and `PeerAddr::Unix("")` for
   abstract names (and returning `Unsupported` on Hermit, which has no
@@ -44,8 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   timeout expires, and resolves `WouldBlock` immediately when no timeout is
   set, matching the io_uring driver.
 
-- In the opt-in portable-driver build on io_uring
-  (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+), NVMe passthrough
+- In the default Linux build (the portable driver on io_uring, Linux
+  6.8+), NVMe passthrough
   (`open_nvme_device`, `close_nvme_device`, `nvme_lba_size`, `nvme_read`,
   `nvme_write`, and `nvme_flush`) executes on `UringBackend` through
   `IORING_OP_URING_CMD` (with `IORING_URING_CMD_FIXED` for buffers in
@@ -56,8 +56,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   when pointed at an NVMe-generic character device via
   `RINGLINE_NVME_TEST_DEV` and skips cleanly otherwise.
 
-- In the opt-in portable-driver build on io_uring
-  (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+), UDP sockets use
+- In the default Linux build (the portable driver on io_uring, Linux
+  6.8+), UDP sockets use
   multishot `RECVMSG` with per-socket provided buffer rings (preserving
   `UDP_GRO` segment boundaries and `MSG_TRUNC` dropping on both connected and
   unconnected sockets, zero-copy `with_datagram`, and `ENOBUFS` re-arm on
@@ -69,8 +69,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   this build, and launch includes per-socket UDP provided buffer rings in its
   `RLIMIT_MEMLOCK` calculation.
 
-- In the opt-in portable-driver build on io_uring
-  (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+),
+- In the default Linux build (the portable driver on io_uring, Linux
+  6.8+),
   `process::Child::wait` waits on the child's pidfd via io_uring `PollAdd`
   (with best-effort cancel when `WaitFuture` is dropped), and filesystem
   metadata operations (`fs::open` / `fs::create`, `direct_io::open`,
@@ -79,8 +79,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the blocking disk-I/O thread pool, with in-flight fd-bearing completions
   reaped and closed before the ring drops on worker exit.
 
-- In the opt-in portable-driver build on io_uring
-  (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+), TLS records are
+- In the default Linux build (the portable driver on io_uring, Linux
+  6.8+), TLS records are
   sealed into send-pool slots (with receive-path sealed output waiting for
   slots when the pool is full and `SendHalf::send_pool_held` counting held
   slots), and `ConfigBuilder::tls_send_zc_threshold`,
@@ -93,8 +93,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   refusal, or `-ENOMEM`, and the `ringline/tls_zc_pool` and `ringline/ring`
   (`tls_send_zc`, `tls_send_zc_fixed`) counters, matching the io_uring driver.
 
-- In the opt-in portable-driver build on io_uring
-  (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+), plaintext
+- In the default Linux build (the portable driver on io_uring, Linux
+  6.8+), plaintext
   zero-copy sends (`SendHalf::send_parts`, `AsyncSendBuilder::build`,
   `AsyncSendBuilder::submit_batch`, `AsyncSendBuilder::submit_batch_admitted`,
   and `SendHalf::zero_copy_capped`) run on `UringBackend` using `SEND_ZC` /
@@ -106,8 +106,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `sendmsg` fallback, and the 1 s shutdown grace window before resetting peers
   that do not read match the io_uring driver.
 
-- In the opt-in portable-driver build on io_uring
-  (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+), registered memory
+- In the default Linux build (the portable driver on io_uring, Linux
+  6.8+), registered memory
   regions (`ConfigBuilder::registered_regions`, `Runtime::register_region`,
   `Runtime::unregister_region`), fixed-buffer sends from one registered region
   (`IORING_RECVSEND_FIXED_BUF`, `ConfigBuilder::fixed_buffer_sends`,
@@ -203,22 +203,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `UdpRecvBufferRing` (UDP receives land in a ring of `udp_recv_buffer`
   buffers; a datagram that does not fit in a buffer with its 144-byte
   receive header and address region (176 bytes with `udp_gro`) is
-  dropped). Both are true on the io_uring backend and false on mio and on
-  the portable driver over io_uring (below).
+  dropped). Both are true on io_uring, in the default build and with
+  `--cfg ringline_uring_driver`, and false on mio.
 
-- An opt-in build, `RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8
-  or later, runs the portable driver (the one the mio backend uses) on
-  io_uring instead of mio. `backend()` returns `Backend::IoUring` in it.
-  Stream sockets, connects, waits for a
-  datagram to arrive, and fs and direct I/O reads and writes go through the
-  ring; datagram sends and receives are system calls on the socket, and
-  opens, fsyncs and the other file operations stay on the disk-I/O thread
-  pool. The launch checks the kernel floor and `RLIMIT_MEMLOCK` (for the
-  ring) as the io_uring backend does. NVMe passthrough, zero-copy sends and
-  provided-buffer UDP receives are not available in it. A ring setup the
-  kernel refuses is reported as `Error::Io` carrying the same message, not
-  `Error::RingSetup`. Without the cfg, the io_uring and mio builds behave as
-  before.
+- The portable driver (the one the mio backend uses) runs on io_uring
+  through a new completion backend. On Linux 6.8 and later this is the
+  default build (see Changed). Launch checks the kernel floor and
+  `RLIMIT_MEMLOCK` as the io_uring driver does.
 
 - The `ringkern-backend` feature (implies `ringkern`; no effect off
   Hermit): on Hermit, runs the portable driver on Ringkern's ring2 kernel
@@ -824,8 +815,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Performance
 
-- In the opt-in portable-driver build on io_uring
-  (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+), a worker submits
+- In the default Linux build (the portable driver on io_uring, Linux
+  6.8+), a worker submits
   queued sends and flushes the ring partway through a pass over its ready
   tasks: before polling the next task, each time the tasks polled since the
   pass began or since the last such submit have sealed 64 KiB of TLS records
@@ -875,14 +866,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Changed
 
 - On Linux 6.8 and later the default build runs the portable driver on
-  io_uring, the build `RUSTFLAGS="--cfg ringline_uring_backend"` selected
-  until now, in place of the io_uring driver, which is no longer compiled.
-  The entries above that describe the opt-in portable-driver build on
-  io_uring describe the default Linux build. `backend()` still returns
-  `Backend::IoUring`. `RUSTFLAGS="--cfg ringline_uring_driver"` builds the
-  io_uring driver instead; it is deprecated and will be removed in a later
-  release. `--cfg ringline_uring_backend` is accepted and changes nothing.
-  `RINGLINE_STUB_ENGINE=1` now builds the io_uring driver.
+  io_uring in place of the io_uring driver, which is no longer compiled.
+  The entries above that name the default Linux build describe it.
+  `backend()` still returns `Backend::IoUring`.
+  `RUSTFLAGS="--cfg ringline_uring_driver"` builds the io_uring driver
+  instead; it is deprecated and will be removed in a later release.
+  `RINGLINE_STUB_ENGINE=1` also builds the io_uring driver.
 
 - On Linux, merged accept and per-worker accept steering (behind the
   `unstable-accept` feature) are ignored in the default build, as on mio:
@@ -2269,8 +2258,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   refused) or the connection was torn down. A plaintext send in that state
   still waits; `close()` fails both.
 
-- On the portable driver (mio, and the opt-in `ringline_uring_backend` build on
-  io_uring), a send error on an established plaintext connection whose read
+- On the portable driver (mio, and the default Linux build, where it runs
+  on io_uring), a send error on an established plaintext connection whose read
   half is open now drains bytes already queued in the socket (cancelling any
   in-flight receive or hangup poll first and reading without waiting up to the
   1 MiB abort-drain budget) before ending the read half with the send error,
@@ -2282,8 +2271,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   reader consumes the buffered bytes and closes it (matching the TLS receive
   error path).
 
-- In the opt-in portable-driver build on io_uring
-  (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+), worker setup now
+- In the default Linux build (the portable driver on io_uring, Linux
+  6.8+), worker setup now
   returns `Error::RingSetup` and `Error::BufferRegistration` directly instead
   of flattening them into `Error::Io`, workers no longer spawn idle `rl-disk-*`
   threads (all filesystem and direct I/O operations run on the ring, capping
@@ -2291,7 +2280,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `ConfigBuilder::disk_io_threads(0)` is accepted with `fs` or `direct_io`
   enabled). On the portable driver generally, `ringline/recv_direct` counters
   (`armed`, `known_length`, `bytes`, `hangup`, `stale`, plus `poll_first` on
-  `ringline_uring_backend`) are now incremented, and a connection closed by the
+  io_uring) are now incremented, and a connection closed by the
   orphan drain with `tick_timeout_us(0)` no longer blocks in `wait_for_io`
   before its close is finalized.
 

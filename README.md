@@ -86,7 +86,7 @@ The io_uring backend has this worker-local shape:
 ```
 
 Each worker thread owns its backend driver, executor, connection table, and
-handler instance. On the io_uring backend, each worker also owns:
+handler instance. In an io_uring build, each worker also owns:
 
 - A dedicated **io_uring** instance (SQ + CQ)
 - A **ring-provided buffer pool** for UDP receives (kernel selects buffers at completion time); a plaintext TCP or Unix connection receives into its own accumulator, and a TLS connection into its TLS engine's ciphertext buffer
@@ -94,6 +94,9 @@ handler instance. On the io_uring backend, each worker also owns:
 - A **fixed file table** for O(1) fd lookups (no per-syscall fd table traversal)
 
 ## io_uring Features Used
+
+The default Linux build uses these, except that it closes without hard-linked
+chains; the io_uring driver (`--cfg ringline_uring_driver`) uses all of them.
 
 | Feature | Purpose |
 |---------|---------|
