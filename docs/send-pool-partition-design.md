@@ -492,7 +492,7 @@ into one breaking release of ringline and its client crates (principle 9).
 On `MioBackend` the pool is an admission budget: `send_bounded` reserves a
 count of slots, and plain sends copy into a heap buffer and use no pool slots
 (`handler.rs`, `docs/mio-bounded-send-design.md`). In a
-`ringline_uring_backend` build a plaintext `send` copies into pool slots as
+`uring_engine_only` build a plaintext `send` copies into pool slots as
 on io_uring, and a plaintext bounded send still holds a count permit. There
 is no slot memory to take for a plaintext bounded send, so it keeps count
 permits; section 4 applies to io_uring only. With

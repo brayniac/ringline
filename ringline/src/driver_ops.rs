@@ -429,7 +429,7 @@ pub(crate) trait DriverIo {
     /// (`runtime::io::in_reader_callback`) and the bytes it forwarded read
     /// back afterwards ([`take_forward_zc_consumed`](Self::take_forward_zc_consumed)).
     /// False on the portable driver, which forwards by copying, except in a
-    /// `ringline_uring_backend` build.
+    /// `uring_engine_only` build.
     const ZERO_COPY_FORWARD: bool;
 
     // ── receive ─────────────────────────────────────────────────────────
@@ -449,14 +449,14 @@ pub(crate) trait DriverIo {
 
     /// Bytes a zero-copy `forward_recv_buf` detached from the accumulator
     /// during the closure that just ran, cleared as it is read. Always 0 on
-    /// the portable driver outside a `ringline_uring_backend` build.
+    /// the portable driver outside a `uring_engine_only` build.
     fn take_forward_zc_consumed(&mut self, conn_index: u32) -> usize;
 
     /// `forward_recv_buf` of `data` on `conn`, whose generation the caller
     /// checked, sent from the detached accumulator under a guard when `data`
     /// is the whole accumulator inside the connection's reader callback.
     /// `None` when that path does not apply and the caller copies; always
-    /// `None` on the portable driver outside a `ringline_uring_backend`
+    /// `None` on the portable driver outside a `uring_engine_only`
     /// build.
     fn forward_recv_buf_zero_copy(
         &mut self,
@@ -475,12 +475,12 @@ pub(crate) trait DriverIo {
     // ── sends ───────────────────────────────────────────────────────────
 
     /// Bring the send queues' sealed TLS output up to date. A no-op on the
-    /// portable driver outside `ringline_uring_backend`, which holds no sealed
+    /// portable driver outside `uring_engine_only`, which holds no sealed
     /// output.
     fn sync_sealed_output(&mut self, executor: &mut Executor);
 
     /// Whether sealed TLS output waits on `conn_index`. Always false on the
-    /// portable driver outside `ringline_uring_backend`.
+    /// portable driver outside `uring_engine_only`.
     fn sealed_output_waiting(&self, conn_index: u32) -> bool;
 
     /// Whether `conn_index`'s TLS close_notify is queued, after which sends
@@ -545,7 +545,7 @@ pub(crate) trait DriverIo {
     ) -> Result<(), crate::error::UdpSendError>;
 
     /// Take socket `udp_index`'s pending send error: on the io_uring driver
-    /// and in a `ringline_uring_backend` build, the first send completion error
+    /// and in a `uring_engine_only` build, the first send completion error
     /// since the last report; elsewhere on the portable driver, the socket's
     /// `SO_ERROR`.
     fn udp_take_error(&mut self, udp_index: u32) -> io::Result<Option<io::Error>>;

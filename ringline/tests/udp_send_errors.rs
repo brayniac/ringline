@@ -2,10 +2,10 @@
 //! How a UDP send's error reaches the caller, and when
 //! `ringline/udp` `op=datagrams_sent` counts a send.
 //!
-//! On io_uring and in a `--cfg ringline_uring_backend` build, `send_to` returns
+//! On io_uring and in a `uring_engine_only` build, `send_to` returns
 //! at submission. A send that fails in the kernel is reported by the socket's
 //! next `send_to` or by `take_error`, and `DATAGRAMS_SENT` counts a send at its
-//! successful completion. On mio outside `ringline_uring_backend`, `send_to`
+//! successful completion. On mio outside `uring_engine_only`, `send_to`
 //! returns its own send's error and counts a success at the call.
 //!
 //! The metrics are process-global, so this file's tests run one at a time
@@ -140,7 +140,7 @@ fn run_sender() -> (Vec<String>, Vec<Vec<u8>>) {
     (RESULTS.lock().unwrap().clone(), received)
 }
 
-/// On io_uring and in a `--cfg ringline_uring_backend` build, a send that fails
+/// On io_uring and in a `uring_engine_only` build, a send that fails
 /// in the kernel returns `Ok` at the call, is not counted as sent, and is
 /// reported once: by `take_error`, or by the next `send_to`, which sends
 /// nothing.
@@ -167,7 +167,7 @@ fn a_failed_udp_send_is_reported_by_a_later_call() {
     assert_eq!(received, vec![b"good".to_vec()]);
 }
 
-/// On mio outside `ringline_uring_backend`, each send returns its own error,
+/// On mio outside `uring_engine_only`, each send returns its own error,
 /// `take_error` has nothing (the error was the call's own, not the socket's),
 /// and only the sends that succeeded are counted.
 #[cfg(not(any(has_io_uring, uring_engine_only)))]

@@ -1,6 +1,6 @@
 #![allow(clippy::manual_async_fn)]
 //! An open that fails on a path with an interior NUL leaves the file table as
-//! it was, for fs, direct I/O and (io_uring and `ringline_uring_backend`)
+//! it was, for fs, direct I/O and (io_uring and `uring_engine_only`)
 //! NVMe: with two slots, three failed opens are followed by two that succeed.
 
 mod common;

@@ -30,7 +30,7 @@ Within the core crate, the main boundaries are:
   (`backend/portable/mio.rs`, implementing the trait in
   `backend/completion_backend/`), which adapts mio's readiness events and,
   on Hermit with the `ringkern` feature, runs block-device reads and writes
-  in Ringkern's completion ring. In a `ringline_uring_backend` build the
+  in Ringkern's completion ring. In a `uring_engine_only` build the
   same driver runs on `UringBackend` (`backend/portable/uring.rs`), which
   submits each operation to io_uring, and `backend/uring/`'s driver is not
   compiled. On Hermit with the `ringkern-backend` feature it runs on
@@ -55,7 +55,7 @@ entry point; `on_tick` is a synchronous callback inside the worker loop.
 2. Create one bounded accepted-connection channel and one wake handle per
    worker. The channel carries `(RawFd, SocketAddr)`.
 3. Start configured resolver, process-spawner, and blocking pools. Mio
-   (outside `ringline_uring_backend`) can also create per-worker disk-I/O
+   (outside `uring_engine_only`) can also create per-worker disk-I/O
    pools.
 4. Spawn `rl-work-{worker_id}` threads. Each optionally pins itself to a
    CPU, creates its handler, `Driver`, and `Executor`, calls `prepare_run`, and
@@ -65,7 +65,7 @@ entry point; `on_tick` is a synchronous callback inside the worker loop.
 
 The auxiliary thread names are `rl-rslv-{i}` (resolver), `rl-spwn-{i}`
 (process spawner), `rl-blok-{i}` (blocking pool), and, on Mio (outside
-`ringline_uring_backend`), `rl-disk-{worker_index}-{i}`, since each worker has
+`uring_engine_only`), `rl-disk-{worker_index}-{i}`, since each worker has
 its own disk-I/O pool.
 Linux keeps the first 15 bytes of a thread name. A name with one index fits
 up to a 7-digit index; a disk-I/O name fits while its two indexes have 6
@@ -82,7 +82,7 @@ acceptor accepts from a non-blocking listener until it is empty, then waits in
 bounded per-worker channel, then wakes that worker: on io_uring it writes the
 worker's eventfd, and on Mio it wakes the worker's completion backend
 (`MioBackend`, or `UringBackend`, whose waker is an eventfd, in a
-`ringline_uring_backend` build) through the backend's waker, which the worker
+`uring_engine_only` build) through the backend's waker, which the worker
 installs in its wake handle at startup. Optional
 service pools return results through per-worker channels and use the same
 cross-thread wake mechanism. A shared atomic shutdown flag and the per-worker
@@ -171,7 +171,7 @@ task-waker scheme are shared. The I/O mechanisms are not:
 | File/direct I/O | Submitted through the ring | Dedicated disk-I/O pool; on Hermit with the `ringkern` feature, reads and writes on a block device are `Read` and `Write` operations, which `MioBackend` runs in Ringkern's completion ring |
 | NVMe and registered regions | Supported | Unsupported |
 
-The Mio column describes `MioBackend`. In a `ringline_uring_backend` build
+The Mio column describes `MioBackend`. In a `uring_engine_only` build
 the portable driver runs on `UringBackend` instead: its cross-thread wake is
 an eventfd, sockets and files take slots in the ring's fixed file table when
 it has room, and all filesystem, direct I/O, and NVMe operations run on the
@@ -250,7 +250,7 @@ Backend completion handling runs either way: the completion is required to
 release pool or slab resources and advance the queue. The `build` and
 `submit_batch` of `send_parts`, and `forward_recv_buf`, return a
 `SendCompletion` the same way. On io_uring, and on mio in a
-`ringline_uring_backend` build, `send_parts` can retain guarded user memory for
+`uring_engine_only` build, `send_parts` can retain guarded user memory for
 zero-copy sends; on mio otherwise guards are consumed by copying.
 
 `send_backpressured` differs from all of these in *when* it is admitted. The

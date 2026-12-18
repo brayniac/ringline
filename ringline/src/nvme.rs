@@ -12,7 +12,7 @@
 //! - NVMe device accessible via `/dev/ng*` (requires `CAP_SYS_ADMIN` or udev rules)
 //!
 //! Available on the io_uring backend and on the portable driver running on
-//! io_uring (`--cfg ringline_uring_backend`). On mio and Ringkern every NVMe
+//! io_uring (`uring_engine_only`). On mio and Ringkern every NVMe
 //! call fails with `Unsupported` (`nvme_read` and `nvme_write` resolve to it).
 //! On io_uring a call that finds the ring's submission queue full submits the
 //! queue inline before pushing, and if that submit fails, queues the command

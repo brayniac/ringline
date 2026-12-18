@@ -143,6 +143,11 @@ handler instance. On the io_uring backend, each worker also owns:
   benchmarking.
 - An io_uring build run on a kernel older than 6.8 fails at launch with
   `Error::RingSetup`, naming the running kernel.
+- On io_uring the default build runs ringline's portable driver through an
+  io_uring completion backend. `RUSTFLAGS="--cfg ringline_uring_driver"`
+  builds the io_uring driver that was the default through 0.6; it is
+  deprecated and will be removed. `ringline::backend()` returns
+  `Backend::IoUring` for both.
 - macOS and other Mio-supported Unix targets always use the Mio backend.
   Linux builds can force it with `--features force-mio`.
 - Requires a 64-bit target.

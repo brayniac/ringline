@@ -282,10 +282,9 @@ struct Args {
     /// - `copy`: `with_data` + `send`, which copies the received bytes
     ///   into a send, with the `SendCompletion` dropped.
     /// - `forward`: `with_data` + `forward_recv_buf` — the ordinary
-    ///   parse-then-forward loop a protocol server would write. On io_uring,
-    ///   and on mio in a `ringline_uring_backend` build, it sends the
-    ///   accumulator under a guard (zero-copy at or above
-    ///   `send_zc_threshold`); on mio otherwise it copies.
+    ///   parse-then-forward loop a protocol server would write. On Linux
+    ///   io_uring (either driver) it sends the accumulator under a guard
+    ///   (zero-copy at or above `send_zc_threshold`); on mio it copies.
     #[arg(long, value_enum)]
     echo_mode: Option<EchoMode>,
 
@@ -390,6 +389,12 @@ struct Args {
     /// An A/B harness that builds both must verify it got both — a build that
     /// fails and leaves the previous binary in place otherwise measures the
     /// same arm twice and reports a dead heat.
+    ///
+    /// Prints `portable-io_uring` for ringline's portable driver on io_uring
+    /// (the default Linux build), `io_uring` for its io_uring driver
+    /// (`--cfg ringline_uring_driver`), and `mio` otherwise. These name the
+    /// driver, so on Linux they differ from `ringline::backend()`, which
+    /// reports `io_uring` for both io_uring builds.
     #[arg(long)]
     print_backend: bool,
 
@@ -569,7 +574,8 @@ fn dump_runtime_metrics(path: Option<&std::path::Path>) {
     }
 }
 
-/// The backend this binary was compiled against, as a word.
+/// The ringline driver this binary was compiled against, as a word: see
+/// `--print-backend`.
 const RINGLINE_BACKEND: &str = if cfg!(has_io_uring) {
     "io_uring"
 } else if cfg!(uring_engine_only) {
@@ -926,7 +932,7 @@ fn run_ringline(cfg: EchoCfg) {
         if tls {
             refuse("cannot be combined with --tls");
         }
-        if !cfg!(has_io_uring) {
+        if !cfg!(any(has_io_uring, uring_engine_only)) {
             refuse("needs the io_uring backend");
         }
         // A send takes at most 8 guards (ringline's `MAX_GUARDS`).

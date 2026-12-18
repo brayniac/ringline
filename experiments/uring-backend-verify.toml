@@ -1,12 +1,15 @@
-# The portable driver on io_uring (`--cfg ringline_uring_backend`).
+# ringline's builds on one Linux VM.
 #
 # On one VM, applies `change.patch` (an artifact: `git diff <ref>..HEAD`) to
-# `ref` and runs `cargo nextest run {args}` for one build: `mode=portable` (the
-# portable driver on UringBackend), `mode=uring` (the io_uring default),
-# `mode=epoll` (force-mio) or `mode=poll` (force-mio on mio's poll selector).
-# `args` selects the crates and tests, for example `--workspace` or
-# `-p ringline --lib -E test(/uring/)`. Each build first prints the backend
-# `bench-server --print-backend` reports.
+# `ref` and runs `cargo nextest run {args}` for one build: `mode=uring` (the
+# default Linux build), `mode=driver` (the io_uring driver,
+# `--cfg ringline_uring_driver`), `mode=epoll` (force-mio) or `mode=poll`
+# (force-mio on mio's poll selector). `args` selects the crates and tests, for
+# example `--workspace` or `-p ringline --lib -E test(/uring/)`. Each build
+# first prints the backend `bench-server --print-backend` reports and stops if
+# it is not the one the mode expects. A `ref` from before the portable driver
+# became the default builds the io_uring driver for `mode=uring` and stops
+# there.
 #
 # Read `RESULT mode=... rc=...` and the nextest `Summary` line in run.log.
 #
@@ -15,13 +18,13 @@
 #   git diff <ref>..HEAD > change.patch
 #   systemslab artifact upload change.patch --context "$CTX"
 #   systemslab submit experiments/uring-backend-verify.toml --context "$CTX" \
-#     -p mode=portable -p ref=<ref> -p patch_artifact=<id> -p args="--workspace"
+#     -p mode=uring -p ref=<ref> -p patch_artifact=<id> -p args="--workspace"
 
-name = "uring backend {mode} {args} on {image}"
+name = "ringline {mode} {args} on {image}"
 
 [params]
 image = "debian-13-6.12"
-mode = "portable"
+mode = "uring"
 ref = "ff5423b9"
 repo = "https://github.com/ringline-rs/ringline"
 patch_artifact = "set-me"
@@ -73,10 +76,10 @@ echo 1 > /home/anvil/status
   sudo prlimit --pid $BASHPID --memlock=unlimited:unlimited --nofile=65536:65536 || exit 1
   ulimit -n; ulimit -l
   case "{mode}" in
-    portable) FEAT=""; export RUSTFLAGS="--cfg ringline_uring_backend" ;;
-    uring) FEAT=""; export RUSTFLAGS="" ;;
-    epoll) FEAT="--features force-mio"; export RUSTFLAGS="" ;;
-    poll) FEAT="--features force-mio"; export RUSTFLAGS="--cfg mio_unsupported_force_poll_poll" ;;
+    uring) FEAT=""; export RUSTFLAGS=""; WANT=portable-io_uring ;;
+    driver) FEAT=""; export RUSTFLAGS="--cfg ringline_uring_driver"; WANT=io_uring ;;
+    epoll) FEAT="--features force-mio"; export RUSTFLAGS=""; WANT=mio ;;
+    poll) FEAT="--features force-mio"; export RUSTFLAGS="--cfg mio_unsupported_force_poll_poll"; WANT=mio ;;
     *) echo "BAD MODE"; exit 1 ;;
   esac
   echo "mode={mode} FEAT=$FEAT RUSTFLAGS=$RUSTFLAGS"
@@ -88,7 +91,9 @@ echo 1 > /home/anvil/status
   git apply /home/anvil/change.patch || exit 1
   git status --short | head -50
   cargo build --locked -q -p ringline-bench --bin bench-server $FEAT || exit 1
-  echo "backend=$("$CARGO_TARGET_DIR/debug/bench-server" --print-backend)"
+  got=$("$CARGO_TARGET_DIR/debug/bench-server" --print-backend)
+  echo "backend=$got want=$WANT"
+  [ "$got" = "$WANT" ] || exit 1
   cargo nextest run --locked --no-fail-fast $FEAT {args} > /home/anvil/suite.out 2>&1
   rc=$?
   echo "RESULT mode={mode} rc=$rc"

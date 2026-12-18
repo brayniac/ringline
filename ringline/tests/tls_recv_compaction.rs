@@ -3,7 +3,7 @@
 //! process-wide `ringline/recv_ring` counter. In its own test binary, with one
 //! test, so no other runtime in the process adds to it.
 //!
-//! Runs on io_uring (`has_io_uring` and `ringline_uring_backend`): on
+//! Runs on io_uring (`has_io_uring` and `uring_engine_only`): on
 //! `MioBackend`, some runs with `compact_at_message_start` move as much as
 //! runs without it, so no bound separates the two. On every backend,
 //! `tls_recv_compaction_rr` covers messages answered one at a time.

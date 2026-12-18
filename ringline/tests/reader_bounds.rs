@@ -331,7 +331,7 @@ fn a_panicking_with_bytes_callback_leaves_the_bytes_buffered() {
     assert_eq!(run(MODE_BYTES_PANIC), expected(5));
 }
 
-/// On io_uring, and in the `ringline_uring_backend` build, a `with_data`
+/// On io_uring, and in the `uring_engine_only` build, a `with_data`
 /// callback that forwards the whole accumulator zero-copy and then panics
 /// must not leave the forwarded count for the next read, which would then
 /// consume nothing and deliver its bytes twice. The forward took `hello` out

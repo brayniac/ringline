@@ -4,7 +4,7 @@ pub(crate) mod driver;
 pub(crate) mod event_loop;
 pub(crate) mod launch;
 // `MioBackend`, the completion backend the driver runs every operation on,
-// except in the `ringline_uring_backend` build and on Hermit with
+// except in the `uring_engine_only` build and on Hermit with
 // `ringkern-backend`. Compiled there too; the driver does not use it.
 #[cfg_attr(
     any(
@@ -20,7 +20,7 @@ pub(crate) mod mio;
 #[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
 pub(crate) mod ringkern;
 // `UringBackend`, the completion backend on io_uring, which the driver runs
-// on in the `ringline_uring_backend` build (`uring_engine_only`).
+// on in the `uring_engine_only` build.
 #[cfg(uring_engine_only)]
 pub(crate) mod uring;
 pub(crate) mod wake;

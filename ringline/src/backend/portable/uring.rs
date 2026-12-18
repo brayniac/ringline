@@ -1,5 +1,5 @@
 //! [`UringBackend`]: the [`CompletionBackend`] on io_uring, which the
-//! portable driver runs on in the `ringline_uring_backend` build
+//! portable driver runs on in the `uring_engine_only` build
 //! (`uring_engine_only`).
 //!
 //! It submits through the io_uring driver's [`Ring`] and engine, so the ring

@@ -44,7 +44,7 @@ pub struct Child {
     pid: u32,
     /// `None` on targets without `pidfd_open` (non-Linux). Held to keep the
     /// pidfd open until the `Child` drops; only `wait` reads it, on io_uring
-    /// and in `ringline_uring_backend` builds.
+    /// and in `uring_engine_only` builds.
     #[cfg_attr(not(any(has_io_uring, uring_engine_only)), allow(dead_code))]
     pidfd: Option<OwnedFd>,
 }
@@ -129,8 +129,8 @@ impl Child {
     }
 
     /// Wait for the child to exit (supported on io_uring and in
-    /// `ringline_uring_backend` builds; returns `Unsupported` on mio outside
-    /// `ringline_uring_backend` and on Ringkern).
+    /// `uring_engine_only` builds; returns `Unsupported` on mio outside
+    /// `uring_engine_only` and on Ringkern).
     #[cfg(not(any(has_io_uring, uring_engine_only)))]
     pub fn wait(&self) -> io::Result<WaitFuture> {
         Err(io::Error::new(
@@ -239,7 +239,7 @@ impl Future for WaitFuture {
 }
 
 /// Release a wait's entries. A waiter still registered means its poll has not
-/// completed, so on io_uring (and in `ringline_uring_backend` builds) the poll
+/// completed, so on io_uring (and in `uring_engine_only` builds) the poll
 /// is cancelled: it would otherwise stay armed, holding the pidfd's file,
 /// until the child exits. The cancel is best effort; if it cannot be pushed,
 /// the poll completes when the child exits and its completion finds no waiter.

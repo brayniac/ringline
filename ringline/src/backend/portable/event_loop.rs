@@ -98,7 +98,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     }
 
     /// Whether exit left a read or write (`disk_io_borrowing`) running on a
-    /// pool thread, on the ring in a `ringline_uring_backend` build, or, with
+    /// pool thread, on the ring in a `uring_engine_only` build, or, with
     /// the `ringkern` feature on Hermit, in Ringkern's completion ring, which
     /// can still use memory the event loop and its tasks own; the caller must then leak the event loop (#856).
     pub(crate) fn memory_in_use_at_exit(&self) -> bool {
@@ -7095,7 +7095,7 @@ mod tests {
     #[test]
     fn worker_exit_writes_the_queued_sends_that_fit() {
         const SENDS: usize = 3000;
-        // In a `ringline_uring_backend` build each send takes a pool slot.
+        // In a `uring_engine_only` build each send takes a pool slot.
         let config = ConfigBuilder::new()
             .workers(1)
             .pin_to_core(false)
@@ -7128,7 +7128,7 @@ mod tests {
     fn worker_exit_drains_multi_batch_sends_after_mid_pass_submit() {
         const SENDS: usize = 3000;
         // `seal_record` takes one slot at a time; in a
-        // `ringline_uring_backend` build each send takes one too.
+        // `uring_engine_only` build each send takes one too.
         let config = ConfigBuilder::new()
             .workers(1)
             .pin_to_core(false)

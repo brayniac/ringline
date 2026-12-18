@@ -1,5 +1,5 @@
 //! End-to-end TLS zero-copy sends on `io_uring` (both the io_uring driver and
-//! the portable driver on `--cfg ringline_uring_backend`): unregistered
+//! the portable driver on `uring_engine_only`): unregistered
 //! coalesced ciphertext runs, registered send-pool runs (including a per-listener
 //! `bind_tls` server without a top-level `ConfigBuilder::tls`), and slot
 //! reclamation after `F_NOTIF`.

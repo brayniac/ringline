@@ -16,7 +16,7 @@
 //! `IORING_OP_WRITE` and `IORING_OP_FSYNC` on that fixed file, and a close is
 //! an `IORING_OP_CLOSE`. On mio they are `open`, `pread`, `pwrite` and
 //! `fsync` on the disk-I/O pool, with `F_NOCACHE` set after the open in place
-//! of `O_DIRECT` on macOS. In a `ringline_uring_backend` build all direct I/O
+//! of `O_DIRECT` on macOS. In a `uring_engine_only` build all direct I/O
 //! operations run on the worker's ring (`IORING_OP_OPENAT`, `IORING_OP_FSYNC`,
 //! `IORING_OP_READ` / `IORING_OP_READ_FIXED`, `IORING_OP_WRITE` /
 //! `IORING_OP_WRITE_FIXED`, capping single-call transfer lengths at
@@ -115,7 +115,7 @@ impl DirectIoOpenOptions {
     /// Linux 7.3 the kernel sends that write with the FUA bit set and also
     /// flushes the device's cache after it. From 7.4 it sets the FUA bit when
     /// the device supports FUA, and otherwise flushes the cache after the write
-    /// (Linux commit 0d492f40c4ad). In a `ringline_uring_backend` build,
+    /// (Linux commit 0d492f40c4ad). In a `uring_engine_only` build,
     /// writes go out as `IORING_OP_WRITE` / `IORING_OP_WRITE_FIXED`, as on
     /// io_uring.
     /// The kernel sends no FUA and no flush when the device reports a

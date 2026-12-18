@@ -5972,7 +5972,7 @@ pub(crate) mod tests {
 
     /// Queue `len` bytes of `b'f'` on connection `idx` as one entry, settling
     /// `id` when given, through `send_awaited` (or, without an id, `send`).
-    /// In a `ringline_uring_backend` build a plaintext send copies into
+    /// In a `uring_engine_only` build a plaintext send copies into
     /// `SendCopyPool` slots, which these tests' pools are too small to hold
     /// `ROOM_FILL` in, so there the entry `send_awaited` queues elsewhere is
     /// pushed directly: the tests are about one entry larger than the socket
@@ -6405,7 +6405,7 @@ pub(crate) mod tests {
 
     /// An entry longer than one operation carries (`max_send_bytes`, 64 KiB
     /// here) goes out in several, in order, and its id settles once,
-    /// with the whole length, after the last. In a `ringline_uring_backend`
+    /// with the whole length, after the last. In a `uring_engine_only`
     /// build the entry is one 256 KiB pool slot.
     #[test]
     fn an_entry_longer_than_one_operation_settles_once_after_the_last() {
@@ -6553,7 +6553,7 @@ pub(crate) mod tests {
         assert_eq!(
             driver.send_copy_pool.free_count(),
             4,
-            "both permits, and in a ringline_uring_backend build the plain \
+            "both permits, and in a uring_engine_only build the plain \
              send's slot, came back"
         );
         assert!(driver.capacity_released);
@@ -7068,7 +7068,7 @@ pub(crate) mod tests {
     #[test]
     fn twenty_thousand_queued_sends_take_about_twenty_passes() {
         const SENDS: usize = 20_000;
-        // In a `ringline_uring_backend` build each send takes a pool slot.
+        // In a `uring_engine_only` build each send takes a pool slot.
         let config = ConfigBuilder::new()
             .workers(1)
             .pin_to_core(false)
@@ -8225,7 +8225,7 @@ pub(crate) mod tests {
         assert_eq!(*completions[1].1.as_ref().unwrap(), TLS_ZC_PLAINTEXT as u32);
     }
 
-    /// Plaintext `send` in a `ringline_uring_backend` build: a copy into
+    /// Plaintext `send` in a `uring_engine_only` build: a copy into
     /// `SendCopyPool` slots, refused whole when the pool cannot admit it, and
     /// each slot returned once by the path that disposes of its entry.
     #[cfg(uring_engine_only)]

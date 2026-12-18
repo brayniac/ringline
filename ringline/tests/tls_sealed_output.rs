@@ -5,8 +5,8 @@
 //! than a second connection's handshake flight needs. That handshake waits,
 //! and completes once the first peer reads and the slots come back.
 //!
-//! io_uring driver and `--cfg ringline_uring_backend`: on mio outside
-//! `ringline_uring_backend`, TLS output holds no send-pool slots.
+//! io_uring driver and `uring_engine_only`: on mio outside
+//! `uring_engine_only`, TLS output holds no send-pool slots.
 #![cfg(any(has_io_uring, uring_engine_only))]
 
 mod common;

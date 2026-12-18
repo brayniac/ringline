@@ -402,7 +402,7 @@ fn main() {
     if args.span < args.block_size as u64 {
         fail("--span must hold at least one block".into());
     }
-    if args.op.nvme() && !cfg!(has_io_uring) {
+    if args.op.nvme() && !cfg!(any(has_io_uring, uring_engine_only)) {
         fail("nvme-* operations need the io_uring backend".into());
     }
 

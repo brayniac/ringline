@@ -1,6 +1,6 @@
 //! The io_uring driver, and the ring and engine it runs on.
 //!
-//! With `uring_engine_only` (the `ringline_uring_backend` build) only the
+//! With `uring_engine_only` (the default Linux build) only the
 //! ring, the engine and what they need are compiled, for
 //! `backend::portable::uring::UringBackend`; the driver modules are not.
 

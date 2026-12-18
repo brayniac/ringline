@@ -370,7 +370,7 @@ impl Runtime {
     /// - `io::ErrorKind::Other` if a worker has exited. The slot is not
     ///   reused, so each such failure leaves one fewer free slot.
     /// - On the mio backend: always returns `io::ErrorKind::Unsupported`,
-    ///   except in a `ringline_uring_backend` build (which registers the region
+    ///   except in a `uring_engine_only` build (which registers the region
     ///   on each worker's io_uring ring as on the io_uring backend) and on
     ///   Hermit with the `ringkern-backend` feature, where each worker
     ///   registers the region with its ring2 ring for direct I/O reads and
@@ -399,7 +399,7 @@ impl Runtime {
     /// blocks for it. The result holds for the life of the process. On the
     /// mio backend it is always
     /// [`Unsupported`](crate::FixedBufferSends::Unsupported), whatever the
-    /// setting, except in a `ringline_uring_backend` build, which runs the
+    /// setting, except in a `uring_engine_only` build, which runs the
     /// same probe as the io_uring backend.
     pub fn fixed_buffer_sends(&self) -> crate::FixedBufferSends {
         ActiveDriver::fixed_buffer_sends(self.fixed_buffer_sends)
@@ -414,7 +414,7 @@ impl Runtime {
     /// carries the fix to how sends from huge pages are charged; any other
     /// region takes `fixed_buffer_sends`. `None` when `id` names no
     /// registered region, and always on the mio backend outside a
-    /// `ringline_uring_backend` build, which has no fixed-buffer sends.
+    /// `uring_engine_only` build, which has no fixed-buffer sends.
     pub fn region_fixed_buffer_sends(
         &self,
         id: crate::buffer::fixed::RegionId,
@@ -441,7 +441,7 @@ impl Runtime {
     /// connection closes.
     ///
     /// On the mio backend, always returns `io::ErrorKind::Unsupported`,
-    /// except in a `ringline_uring_backend` build (which unregisters the slot
+    /// except in a `uring_engine_only` build (which unregisters the slot
     /// from each worker's io_uring ring as on the io_uring backend) and on
     /// Hermit with the `ringkern-backend` feature, where no later operation
     /// names the region. Ringkern keeps each registration's page list until
@@ -563,11 +563,11 @@ impl Runtime {
     /// io_uring, cancelling each connection's operations in flight and waiting up
     /// to 10 s for the connections to close and for file and NVMe
     /// operations in flight to complete or be cancelled; on mio outside
-    /// `ringline_uring_backend`, waiting up to 10 s for the disk-I/O pool's
+    /// `uring_engine_only`, waiting up to 10 s for the disk-I/O pool's
     /// reads and writes already running, and with the `ringkern` feature on
     /// Hermit first waiting up to 10 s, without cancelling them, for the reads
     /// and writes in Ringkern's completion ring, so up to 20 s there; in a
-    /// `ringline_uring_backend` build, cancelling the reads, writes and NVMe
+    /// `uring_engine_only` build, cancelling the reads, writes and NVMe
     /// commands running on the ring and waiting up to 10 s for them), and
     /// exit their event loops returning `Ok(())`, or
     /// [`Error::TaskPanicked`](crate::Error::TaskPanicked) under
@@ -580,9 +580,9 @@ impl Runtime {
     /// a task does not resume from the `.await` it is suspended at.
     ///
     /// An io_uring worker cancels its file and NVMe operations in
-    /// flight; a mio worker outside `ringline_uring_backend` has its disk-I/O
+    /// flight; a mio worker outside `uring_engine_only` has its disk-I/O
     /// pool skip the requests it has not started, and in a
-    /// `ringline_uring_backend` build cancels the reads, writes and NVMe
+    /// `uring_engine_only` build cancels the reads, writes and NVMe
     /// commands running on its ring; with the `ringkern` feature on Hermit it
     /// cancels nothing in Ringkern's completion ring. If an io_uring
     /// operation, a read or write on either of those rings, or a read or write
@@ -4271,7 +4271,7 @@ mod disk_exit_tests {
     /// parallel threads.
     static SERIAL: Mutex<()> = Mutex::new(());
     /// The file the task reads: a FIFO where the read runs on io_uring (the
-    /// io_uring driver, or `UringBackend` in a `ringline_uring_backend`
+    /// io_uring driver, or `UringBackend` in a `uring_engine_only`
     /// build), and waits in the kernel for data; a regular file on
     /// `MioBackend`, where the pool's hold (`TestFault::hold_disk_io`) keeps
     /// the read from finishing.
@@ -4516,7 +4516,7 @@ mod disk_exit_tests {
 
     /// A read the exit's cancel ends does not hold the worker: it exits at
     /// once and drops its tasks. Only where the read runs on io_uring (the
-    /// io_uring driver, or `UringBackend` in a `ringline_uring_backend`
+    /// io_uring driver, or `UringBackend` in a `uring_engine_only`
     /// build): on `MioBackend` a started pool request cannot be cancelled.
     #[cfg(any(has_io_uring, uring_engine_only))]
     #[test]
@@ -4772,7 +4772,7 @@ mod nofile_tests {
         // fs is on by default with 64 files.
         let default_fs = ConfigBuilder::new().build().unwrap();
         assert_eq!(default_fs.extra_fixed_file_slots(), 64);
-        // NVMe is available on io_uring and `ringline_uring_backend`; under
+        // NVMe is available on io_uring and `uring_engine_only`; under
         // mio and Ringkern it counts zero.
         let with_nvme = ConfigBuilder::new()
             .no_fs()

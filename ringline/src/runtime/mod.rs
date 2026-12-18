@@ -47,12 +47,12 @@ pub(crate) enum IoResult {
 
 /// A queued UDP datagram waiting for an async consumer.
 ///
-/// On the io_uring backend and in a `ringline_uring_backend` build the buffer
+/// On the io_uring backend and in a `uring_engine_only` build the buffer
 /// is borrowed from the kernel-provided buffer ring (`Kernel` variant) and the
 /// consumer must release `bid` via
 /// [`DriverIo::release_udp_buf`](crate::driver_ops::DriverIo::release_udp_buf)
 /// after reading the data so the buffer goes back to the kernel.
-/// On mio outside `ringline_uring_backend` the buffer is owned (`Owned`
+/// On mio outside `uring_engine_only` the buffer is owned (`Owned`
 /// variant) and the `Vec<u8>` is dropped normally.
 pub(crate) struct PendingUdpDatagram {
     pub(crate) peer: std::net::SocketAddr,
@@ -76,12 +76,12 @@ pub(crate) struct PendingUdpDatagram {
 }
 
 pub(crate) enum PendingUdpBuf {
-    /// Owned buffer. Used on mio outside `ringline_uring_backend`; on io_uring
-    /// and in `ringline_uring_backend` builds only unit tests build it.
+    /// Owned buffer. Used on mio outside `uring_engine_only`; on io_uring
+    /// and in `uring_engine_only` builds only unit tests build it.
     #[cfg_attr(any(has_io_uring, uring_engine_only), allow(dead_code))]
     Owned(Vec<u8>),
     /// Reference into a kernel-provided buffer (io_uring driver and
-    /// `ringline_uring_backend` builds, zero-copy).
+    /// `uring_engine_only` builds, zero-copy).
     ///
     /// The pointer is into `ProvidedBufRing::mem` (a `RingMemory`), which is
     /// allocated once and not resized, so it remains valid until `bid` is replenished.
@@ -693,8 +693,8 @@ pub(crate) struct Executor {
     /// Per-UDP-socket: task ID waiting for recv_from (None = no waiter).
     pub(crate) udp_recv_waiters: Vec<Option<u32>>,
     /// Per-UDP-socket: task ID waiting for a free send slot (None = no waiter).
-    /// Driven by the io_uring backend and `ringline_uring_backend` builds' slot
-    /// ring; mio outside `ringline_uring_backend` leaves this empty because
+    /// Driven by the io_uring backend and `uring_engine_only` builds' slot
+    /// ring; mio outside `uring_engine_only` leaves this empty because
     /// sends are synchronous and never suspend.
     #[cfg_attr(not(any(has_io_uring, uring_engine_only)), allow(dead_code))]
     pub(crate) udp_send_ready_waiters: Vec<Option<u32>>,

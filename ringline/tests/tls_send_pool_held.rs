@@ -5,8 +5,8 @@
 //! the send it holds the slots its ciphertext fills
 //! (`SendHalf::send_pool_held`).
 //!
-//! io_uring driver and `--cfg ringline_uring_backend`: on mio outside
-//! `ringline_uring_backend`, a plain TLS send queues an owned buffer and holds
+//! io_uring driver and `uring_engine_only`: on mio outside
+//! `uring_engine_only`, a plain TLS send queues an owned buffer and holds
 //! no send-pool slots.
 #![cfg(any(has_io_uring, uring_engine_only))]
 

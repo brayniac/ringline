@@ -290,7 +290,7 @@ pub(crate) struct ConnSendState {
     ///
     /// - a progress completion of the operation carried `F_WAITED`;
     /// - the operation was submitted before a backend wait and was still in
-    ///   flight after it, except in a `ringline_uring_backend` build, where
+    ///   flight after it, except in a `uring_engine_only` build, where
     ///   the backend reports `Caps::SEND_WAITED` and only `F_WAITED` counts;
     /// - neither had marked the operation, and its final completion carried
     ///   `F_WAITED`.

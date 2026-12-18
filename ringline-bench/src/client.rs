@@ -713,7 +713,7 @@ mod ringline_client {
             // a clamped pool is exactly the condition that produced the
             // collapse above, and it must not look like a server result.
             let slots = want_slots.min(u16::MAX as usize);
-            if cfg!(has_io_uring) && slots < want_slots {
+            if cfg!(any(has_io_uring, uring_engine_only)) && slots < want_slots {
                 eprintln!(
                     "bench-client: WARNING send-copy pool clamped to {slots} slots per worker \
                      (wanted {want_slots}: {per_worker} conns x {inflight} in-flight x \

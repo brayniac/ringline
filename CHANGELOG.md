@@ -208,8 +208,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - An opt-in build, `RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8
   or later, runs the portable driver (the one the mio backend uses) on
-  io_uring instead of mio. `backend()` returns `Backend::PortableIoUring`,
-  which exists only in that build. Stream sockets, connects, waits for a
+  io_uring instead of mio. `backend()` returns `Backend::IoUring` in it.
+  Stream sockets, connects, waits for a
   datagram to arrive, and fs and direct I/O reads and writes go through the
   ring; datagram sends and receives are system calls on the socket, and
   opens, fsyncs and the other file operations stay on the disk-I/O thread
@@ -873,6 +873,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   atomic refcount operations per GET reply. No mio run has measured it.
 
 ### Changed
+
+- On Linux 6.8 and later the default build runs the portable driver on
+  io_uring, the build `RUSTFLAGS="--cfg ringline_uring_backend"` selected
+  until now, in place of the io_uring driver, which is no longer compiled.
+  The entries above that describe the opt-in portable-driver build on
+  io_uring describe the default Linux build. `backend()` still returns
+  `Backend::IoUring`. `RUSTFLAGS="--cfg ringline_uring_driver"` builds the
+  io_uring driver instead; it is deprecated and will be removed in a later
+  release. `--cfg ringline_uring_backend` is accepted and changes nothing.
+  `RINGLINE_STUB_ENGINE=1` now builds the io_uring driver.
+
+- On Linux, merged accept and per-worker accept steering (behind the
+  `unstable-accept` feature) are ignored in the default build, as on mio:
+  `ConfigBuilder::accept_mode(AcceptMode::Merged)` is accepted and the
+  listener runs in pool mode, and `Runtime::set_worker_accepting` checks its
+  arguments and changes nothing. They still take effect with
+  `--cfg ringline_uring_driver`. `unstable-accept` is outside semver; the
+  feature and these items will be removed with the io_uring driver.
 
 - The crypto provider of `TlsConfig::builder()` and
   `TlsClientConfig::builder()` (ringline-tls-config, re-exported as

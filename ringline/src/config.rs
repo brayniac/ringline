@@ -453,12 +453,12 @@ pub struct Config {
     /// Number of disk I/O threads per worker (mio backend only). Each worker's
     /// pool runs the blocking file syscalls (open, pread, pwrite, fsync, stat,
     /// lstat, rename, unlink, mkdir) off the event loop. In a
-    /// `ringline_uring_backend` build all fs and direct I/O operations run on
+    /// `uring_engine_only` build all fs and direct I/O operations run on
     /// the ring instead and no disk-I/O pool is started.
     ///
-    /// 0 = no pool. On the mio backend (outside `ringline_uring_backend`)
+    /// 0 = no pool. On the mio backend (outside `uring_engine_only`)
     /// `validate` refuses 0 while `fs` (on by default) or `direct_io` is set.
-    /// On io_uring and `ringline_uring_backend` the pool is not used.
+    /// On io_uring and `uring_engine_only` the pool is not used.
     /// Default: 2.
     pub(crate) disk_io_threads: usize,
 }
@@ -599,12 +599,12 @@ impl Default for Config {
 impl Config {
     /// The fixed-file-table slots the backend needs beyond the connection
     /// slots: one per `udp_bind` socket, per NVMe device (on io_uring and
-    /// `ringline_uring_backend`), per fs file and per direct I/O file. Zero
+    /// `uring_engine_only`), per fs file and per direct I/O file. Zero
     /// for a wholly absent subsystem. Both the io_uring driver (which
     /// registers one fixed file table per worker sized `max_connections +
     /// extra`) and the RLIMIT_NOFILE check use this, so the two cannot drift.
     ///
-    /// On mio (without `ringline_uring_backend`) and Ringkern the NVMe config
+    /// On mio (without `uring_engine_only`) and Ringkern the NVMe config
     /// is accepted but every NVMe call fails with `Unsupported`, so no slots
     /// are reserved or held.
     #[cfg_attr(target_os = "hermit", allow(dead_code))]
@@ -656,7 +656,7 @@ impl Config {
     }
 
     /// Whether each worker registers its send pool as a fixed buffer: on the
-    /// io_uring driver or in a `--cfg ringline_uring_backend` build, with
+    /// io_uring driver or in a `uring_engine_only` build, with
     /// [`tls_send_zc_registered`](Self::tls_send_zc_registered),
     /// a non-zero `tls_send_zc_threshold`, `fixed_buffer_sends` on, and TLS
     /// configured (`tls`, `tls_client`, or a listener bound with
@@ -935,9 +935,9 @@ impl Config {
                 ));
             }
         }
-        // On mio (outside `ringline_uring_backend`) fs and direct I/O
+        // On mio (outside `uring_engine_only`) fs and direct I/O
         // operations run on the disk-I/O pool, the opens included, so
-        // `disk_io_threads > 0` is required. Under `ringline_uring_backend`
+        // `disk_io_threads > 0` is required. Under `uring_engine_only`
         // all fs and direct I/O operations run on the ring and no pool is
         // started.
         if !cfg!(any(has_io_uring, uring_engine_only)) && self.disk_io_threads == 0 {
@@ -1187,7 +1187,7 @@ impl ConfigBuilder {
     }
 
     /// Set the number of CQ entries (used by the io_uring driver, and by the
-    /// portable driver in a `ringline_uring_backend` build). Must be a power
+    /// portable driver in a `uring_engine_only` build). Must be a power
     /// of 2, at least [`sq_entries`](Self::sq_entries) and at most 65536, the
     /// largest completion queue Linux allows. Default: 65536.
     ///
@@ -1295,7 +1295,7 @@ impl ConfigBuilder {
     /// for it. See the
     /// [`fs` module docs](crate::fs#blocking-file-io-and-connection-closes-io_uring).
     /// Applies to the io_uring driver, and to the portable driver in a
-    /// `--cfg ringline_uring_backend` build, whose ring is set up the same
+    /// `uring_engine_only` build, whose ring is set up the same
     /// way. A build in which the portable driver runs on mio itself ignores
     /// it.
     pub fn iowq_max_workers(mut self, n: u32) -> Self {
@@ -1379,7 +1379,7 @@ impl ConfigBuilder {
     /// always defers and does not block while a deferred receive is waiting.
     ///
     /// Defaults to `false`. The io_uring driver honours it, and so does the
-    /// portable driver in a build with `--cfg ringline_uring_backend`, which
+    /// portable driver in a build with `uring_engine_only`, which
     /// runs it on io_uring. A build in which the portable driver runs on mio
     /// itself ignores it.
     pub fn defer_recv_arm(mut self, on: bool) -> Self {
@@ -1436,7 +1436,7 @@ impl ConfigBuilder {
     ///
     /// On mio it is the sends queued on the sink of a
     /// [`forward_to_conn`](crate::RecvHalf::forward_to_conn). On io_uring, and
-    /// on mio in a `--cfg ringline_uring_backend` build, it is the send slab
+    /// on mio in a `uring_engine_only` build, it is the send slab
     /// entries held by a connection that sends its own receive buffers with
     /// [`forward_recv_buf`](crate::SendHalf::forward_recv_buf), and that cap
     /// applies once the slab is over half used. The source's TCP
@@ -1489,7 +1489,7 @@ impl ConfigBuilder {
     /// connection is refused because the slab is full. `usize::MAX` turns the
     /// cap off. A TLS run at the cap is sent with a copying `sendmsg`
     /// ([`tls_send_zc_threshold`](Self::tls_send_zc_threshold)). On mio outside a
-    /// `--cfg ringline_uring_backend` build, which has no send slab, the cap
+    /// `uring_engine_only` build, which has no send slab, the cap
     /// has no effect.
     ///
     /// Default: 16.
@@ -1501,28 +1501,28 @@ impl ConfigBuilder {
     /// Set the number and size of copy-send pool slots.
     ///
     /// On io_uring, every copy send takes slots from the pool. On mio outside a
-    /// `--cfg ringline_uring_backend` build, a send takes no slot: `send` and
+    /// `uring_engine_only` build, a send takes no slot: `send` and
     /// `send_parts` queue a `Vec`, and the pool bounds only the admission of
     /// [`send_admitted`](crate::SendHalf::send_admitted),
     /// [`send_backpressured`](crate::SendHalf::send_backpressured) and
     /// `submit_batch_admitted` sends, which reserve `ceil(len / slot_size)`
     /// slots (on a TLS connection, enough for the ciphertext bound); in a
-    /// `--cfg ringline_uring_backend` build, plaintext `send` data, plaintext
+    /// `uring_engine_only` build, plaintext `send` data, plaintext
     /// `send_parts` copy parts and TLS records also take pool slots, and a
     /// `send` the pool cannot admit is refused as on io_uring. On both backends the slot size
     /// also caps one `ConnStream` `poll_write`.
     ///
     /// Default: 1024 slots of 16448 bytes. On io_uring and in a
-    /// `--cfg ringline_uring_backend` build, one slot is consumed
+    /// `uring_engine_only` build, one slot is consumed
     /// per chunk of a copy send regardless of how few bytes that chunk holds,
     /// so `count` bounds how many sends can be in flight per worker (in a
-    /// `ringline_uring_backend` build, `forward_to_conn` chunks are not
+    /// `uring_engine_only` build, `forward_to_conn` chunks are not
     /// counted), and `slot_size` decides how many slots (and therefore SQEs)
     /// a large send costs.
     ///
-    /// On io_uring and in a `--cfg ringline_uring_backend` build, `slot_size`
+    /// On io_uring and in a `uring_engine_only` build, `slot_size`
     /// also sizes TLS records: ciphertext is encrypted into these same slots.
-    /// On mio outside `ringline_uring_backend`, records are not written into
+    /// On mio outside `uring_engine_only`, records are not written into
     /// slots, but the slot-size check below still applies. One whole
     /// worst-case record is `F + 29` bytes, where `F` is rustls'
     /// `max_fragment_size` minus its 5-byte header (16384 by default) and 29
@@ -1552,8 +1552,8 @@ impl ConfigBuilder {
 
     /// Set the zero-copy guard send threshold in bytes (0 = always zero-copy).
     ///
-    /// Applies on the io_uring driver and in a `--cfg ringline_uring_backend`
-    /// build. On mio outside `ringline_uring_backend`, every guard is copied,
+    /// Applies on the io_uring driver and in a `uring_engine_only`
+    /// build. On mio outside `uring_engine_only`, every guard is copied,
     /// so this has no effect.
     pub fn send_zc_threshold(mut self, bytes: u32) -> Self {
         self.config.send_zc_threshold = bytes;
@@ -1607,9 +1607,9 @@ impl ConfigBuilder {
     /// than twice the peak holdings refuses some runs, so twice the mean is a
     /// lower bound for sizing. The rule allocates nothing.
     ///
-    /// Applies on the io_uring driver (the default Linux build) and in a
-    /// `--cfg ringline_uring_backend` build; on mio outside
-    /// `ringline_uring_backend`, it has no effect.
+    /// Applies on the io_uring driver and in a
+    /// `uring_engine_only` build; on mio outside
+    /// `uring_engine_only`, it has no effect.
     pub fn tls_send_zc_threshold(mut self, bytes: u32) -> Self {
         self.config.tls_send_zc_threshold = bytes;
         self
@@ -1650,10 +1650,10 @@ impl ConfigBuilder {
     /// Launch counts it in the limit it raises or reports, as it does for
     /// `registered_regions`.
     ///
-    /// Applies on the io_uring driver (the default Linux build) and in a
-    /// `--cfg ringline_uring_backend` build, and only when `tls` or
+    /// Applies on the io_uring driver and in a
+    /// `uring_engine_only` build, and only when `tls` or
     /// `tls_client` is configured or a listener is bound with
-    /// `RinglineBuilder::bind_tls`; on mio outside `ringline_uring_backend`,
+    /// `RinglineBuilder::bind_tls`; on mio outside `uring_engine_only`,
     /// and without TLS, it has no effect.
     pub fn tls_send_zc_registered(mut self, on: bool) -> Self {
         self.config.tls_send_zc_registered = on;
@@ -1727,7 +1727,7 @@ impl ConfigBuilder {
     /// Unix-domain connection. A fixed send that the kernel returns short or
     /// refuses with `EAGAIN` is resent from plain iovecs.
     /// The mio backend ignores this setting outside a
-    /// `ringline_uring_backend` build.
+    /// `uring_engine_only` build.
     pub fn fixed_buffer_sends(mut self, enabled: bool) -> Self {
         self.config.fixed_buffer_sends = enabled;
         self
@@ -1735,8 +1735,8 @@ impl ConfigBuilder {
 
     /// Set the number of scatter-gather send slab slots.
     ///
-    /// Applies on the io_uring driver and in a `--cfg ringline_uring_backend`
-    /// build. On mio outside `ringline_uring_backend`, there is no send slab:
+    /// Applies on the io_uring driver and in a `uring_engine_only`
+    /// build. On mio outside `uring_engine_only`, there is no send slab:
     /// the value is validated and otherwise unused there.
     pub fn send_slab_slots(mut self, n: u16) -> Self {
         self.config.send_slab_slots = n;
@@ -1853,7 +1853,7 @@ impl ConfigBuilder {
     /// The `bgid` is left at its default; override it with
     /// [`udp_recv_buffer_bgid`](Self::udp_recv_buffer_bgid).
     ///
-    /// On io_uring and in a `--cfg ringline_uring_backend` build, every bound
+    /// On io_uring and in a `uring_engine_only` build, every bound
     /// UDP socket has a ring of its own on each worker, so memory use is
     /// `ring_size * buffer_size` per socket and worker. A process binding many
     /// sockets should choose a small ring. On a kernel that charges rings
@@ -1877,12 +1877,12 @@ impl ConfigBuilder {
     /// Datagrams that arrive while the queue is full are dropped and
     /// counted in `udp::DATAGRAMS_DROPPED`. Default: 1024.
     ///
-    /// On the io_uring backend and in a `--cfg ringline_uring_backend` build,
+    /// On the io_uring backend and in a `uring_engine_only` build,
     /// each queued datagram pins one provided ring buffer until it is
     /// consumed, so the effective capacity is clamped to `udp_recv_buffer`
     /// ring_size. At that depth the socket stops reading: later datagrams wait
     /// in its kernel receive buffer and the kernel drops what does not fit,
-    /// which this counter does not see. On mio outside `ringline_uring_backend`,
+    /// which this counter does not see. On mio outside `uring_engine_only`,
     /// datagrams are copied into owned buffers and the full configured depth
     /// is honored.
     pub fn udp_recv_queue_capacity(mut self, capacity: usize) -> Self {
@@ -1900,9 +1900,9 @@ impl ConfigBuilder {
     // ── Optional subsystems ──────────────────────────────────────────
 
     /// Enable NVMe passthrough (on io_uring, and on the portable driver in a
-    /// `ringline_uring_backend` build). On those builds each worker reserves
+    /// `uring_engine_only` build). On those builds each worker reserves
     /// `max_devices` fixed-file slots and allocates its device table and
-    /// command slab; on mio (without `ringline_uring_backend`) and Ringkern
+    /// command slab; on mio (without `uring_engine_only`) and Ringkern
     /// the config is accepted and every NVMe call fails with `Unsupported`
     /// (`nvme_read` and `nvme_write` resolve to it).
     pub fn nvme(mut self, config: crate::nvme::NvmeConfig) -> Self {
@@ -1915,7 +1915,7 @@ impl ConfigBuilder {
     /// `max_files` fixed-file slots for it; on mio its operations run on the
     /// disk-I/O pool (with the `ringkern` feature on Hermit, reads and writes
     /// on a block device run on Ringkern's completion ring; in a
-    /// `ringline_uring_backend` build all direct I/O operations run on the
+    /// `uring_engine_only` build all direct I/O operations run on the
     /// worker's ring).
     pub fn direct_io(mut self, config: crate::direct_io::DirectIoConfig) -> Self {
         self.config.direct_io = Some(config);
@@ -1927,7 +1927,7 @@ impl ConfigBuilder {
     /// fixed-file slots and allocates its file table and command slab; on
     /// mio the operations run on the disk-I/O pool (with the `ringkern`
     /// feature on Hermit, reads and writes on a block device on Ringkern's
-    /// completion ring; in a `ringline_uring_backend` build all filesystem
+    /// completion ring; in a `uring_engine_only` build all filesystem
     /// operations run on the worker's ring), at most
     /// [`max_commands_in_flight`](crate::fs::FsConfig::max_commands_in_flight)
     /// in flight. [`no_fs`](Self::no_fs) turns it off.
@@ -1970,10 +1970,10 @@ impl ConfigBuilder {
     /// worker with fs or direct I/O configured runs its own pool, so a runtime
     /// runs `workers × threads` of them, named `rl-disk-<worker>-<thread>`.
     ///
-    /// 0 means no pool: on the mio backend (outside `ringline_uring_backend`)
+    /// 0 means no pool: on the mio backend (outside `uring_engine_only`)
     /// `build()` then fails while `fs` (on by default; see
     /// [`no_fs`](Self::no_fs)) or `direct_io` is set. On io_uring and
-    /// `ringline_uring_backend` the value is accepted and unused.
+    /// `uring_engine_only` the value is accepted and unused.
     pub fn disk_io_threads(mut self, threads: usize) -> Self {
         self.config.disk_io_threads = threads;
         self

@@ -379,7 +379,7 @@ from it.
 ## mio
 
 The mio backend queues a `Vec<u8>` per send (`data.to_vec()` in
-`DriverCtx::send_inner`), except in a `ringline_uring_backend` build, where
+`DriverCtx::send_inner`), except in a `uring_engine_only` build, where
 a plaintext send copies into `SendCopyPool` slots (`send_plain_pool`). On a
 plaintext connection, a writer on `MioBackend` writes into that `Vec`
 directly, which removes the `to_vec` copy, and the call queues it as

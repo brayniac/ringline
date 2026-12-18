@@ -4601,7 +4601,7 @@ fn async_peer_close_delivers_eof() {
 // ── Send pool exhaustion ────────────────────────────────────────────
 
 /// Handler that fires many `send` calls to exhaust the send pool. On io_uring
-/// and in a `ringline_uring_backend` build a plaintext `send` copies into the
+/// and in a `uring_engine_only` build a plaintext `send` copies into the
 /// pool; on `MioBackend` it queues a `Vec`, which the pool does not bound.
 #[cfg(any(has_io_uring, uring_engine_only))]
 struct PoolExhaustionHandler;
@@ -4701,7 +4701,7 @@ static MULTI_SLOT_RETRY_RESULT: std::sync::OnceLock<Result<(), String>> =
 /// With `send_pool(4, 1024)`: on the client's first byte, take three of the
 /// four slots with 1024-byte fillers, then send a 3000-byte response that
 /// needs three slots while only one is free. On io_uring and in a
-/// `ringline_uring_backend` build the first attempt is refused; the handler
+/// `uring_engine_only` build the first attempt is refused; the handler
 /// sleeps a tick (the fillers' completions release their slots) and resends
 /// the same buffer. On `MioBackend` sends are `Vec`-backed and the first
 /// attempt succeeds.
@@ -4771,7 +4771,7 @@ impl AsyncEventHandler for RetryAfterPoolPressure {
 /// the client saw 3072 `0xCD` + 1024 `0xAB` + 3000 `0xAB`: the byte-pattern
 /// checks below would pass, and the exactly-once check (nothing after the
 /// expected total) would fail with 1024 surplus bytes. A
-/// `ringline_uring_backend` build reserves every slot before copying too. On
+/// `uring_engine_only` build reserves every slot before copying too. On
 /// `MioBackend` the first attempt succeeds and the test pins the contract
 /// without exercising it.
 #[test]
@@ -4861,7 +4861,7 @@ fn multi_slot_send_retry_after_pool_pressure_delivers_exactly_once() {
         .get()
         .expect("handler did not record attempts");
     assert!(attempts >= 1);
-    // On io_uring and in a `ringline_uring_backend` build the pool really
+    // On io_uring and in a `uring_engine_only` build the pool really
     // was three slots short at the first attempt, so the retry path must
     // have been exercised; on `MioBackend` the first attempt succeeds
     // (Vec-backed sends, no pool admission).

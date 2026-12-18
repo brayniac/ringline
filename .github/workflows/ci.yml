@@ -68,7 +68,7 @@ jobs:
 
   clippy-stub-engine:
     # The io_uring driver built and linted on the stub engine, without
-    # UringEngine.
+    # UringEngine. RINGLINE_STUB_ENGINE=1 selects the io_uring driver.
     name: Clippy (stub engine)
     runs-on: ubuntu-latest
     env:
@@ -81,12 +81,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked -p ringline --all-targets -- -D warnings
 
-  clippy-uring-backend:
-    # The portable driver on UringBackend (`--cfg ringline_uring_backend`).
-    name: Clippy (portable driver on io_uring)
+  clippy-uring-driver:
+    # The io_uring driver (`--cfg ringline_uring_driver`), deprecated. The
+    # default Linux build, which the Clippy job lints, runs the portable
+    # driver on UringBackend.
+    name: Clippy (io_uring driver)
     runs-on: ubuntu-latest
     env:
-      RUSTFLAGS: --cfg ringline_uring_backend
+      RUSTFLAGS: --cfg ringline_uring_driver
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -127,10 +129,12 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # --all-features turns on force-mio, so the first two runs are the ones that
-      # render the io_uring docs.
+      # --all-features turns on force-mio, so the first three runs are the ones
+      # that render the io_uring docs: the default build, and the io_uring
+      # driver's.
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --workspace --exclude ringline-bench
+      - run: RUSTFLAGS="--cfg ringline_uring_driver" RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features
 
   audit:
@@ -147,8 +151,14 @@ jobs:
       - run: cargo audit --deny warnings
 
   test:
+    # The default Linux build: the portable driver on UringBackend.
     name: Test
     runs-on: ubuntu-latest
+    env:
+      # RINGLINE_EXPECT_FIXED_SEND=decided fails `fixed_buffer_sends` when the
+      # fixed-buffer send probe cannot decide, so a probe that stops working
+      # does not leave the feature off unnoticed.
+      RINGLINE_EXPECT_FIXED_SEND: decided
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -162,71 +172,71 @@ jobs:
       # ring is about 2.5 MiB, so the limit is lifted; memlock_rings,
       # memlock_limit and memlock_fit set their own. Raised in the same shell
       # as the tests, because each step starts a new one.
-      # RINGLINE_EXPECT_FIXED_SEND=decided fails `fixed_buffer_sends` when the
-      # fixed-buffer send probe cannot decide, so a probe that stops working
-      # does not leave the feature off unnoticed.
-      - env:
-          RINGLINE_EXPECT_FIXED_SEND: decided
-        run: |
+      - run: |
           sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          # Samples for the failure step below, every second: free memory,
+          # free blocks per order, memory PSI and the cgroup's memory.events.
+          cg=$(sed -n 's/^0:://p' /proc/self/cgroup)
+          ( set +e; while :; do
+              echo "$(date +%T.%N | cut -c1-12) $(grep -E '^(MemFree|MemAvailable|Cached):' /proc/meminfo | tr -s ' ' | tr '\n' ' ')"
+              tr -s ' ' < /proc/buddyinfo
+              echo "psi $(head -1 /proc/pressure/memory 2>/dev/null) events $(tr '\n' ' ' < "/sys/fs/cgroup$cg/memory.events" 2>/dev/null)"
+              sleep 1
+            done ) > "$RUNNER_TEMP/memsample.log" 2>&1 &
+          test "$(cargo run --locked -q -p ringline-bench --bin bench-server -- --print-backend)" = portable-io_uring
+          # io_uring_setup at CQ 65536 failed with ENOMEM after a build, with page
+          # cache occupying the memory free 4 MiB blocks would come from. Each selection is
+          # built first, then the page cache is written back and dropped and
+          # memory compacted, so the tests start with those blocks free.
+          # Evidence: experiments/uring-backend-enomem-dropcache.toml.
+          free_blocks() {
+            sync
+            echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
+            echo 1 | sudo tee /proc/sys/vm/compact_memory > /dev/null
+            grep Normal /proc/buddyinfo || cat /proc/buddyinfo
+          }
+          cargo nextest run --locked --workspace --profile ci --no-run
+          free_blocks
           cargo nextest run --locked --workspace --profile ci
           cargo test --locked --workspace --doc
           # Without `unstable-accept`: see the note in the clippy job.
+          cargo nextest run --locked -p ringline --profile ci --no-run
+          free_blocks
           cargo nextest run --locked -p ringline --profile ci
           cargo test --locked -p ringline --doc
-      # Resource state for an io_uring ENOMEM. On kernel 6.12 the uring suite
-      # passes with RLIMIT_MEMLOCK at 8 KiB, so rings are not charged there; on
-      # the 6.17 runners they are (#426), which is why the step above raises it.
-      # Capture the rest in case another source turns up.
+      # Resource state for an io_uring ENOMEM, with the kernel,
+      # meminfo, buddyinfo and the cgroup's memory files. It also prints the
+      # samples the step above records while the builds and tests run: a reading
+      # taken here shows memory after the tests have exited.
       - name: Resource state (on failure)
         if: failure()
         run: |
           # GitHub runs this with `bash -e`, and a diagnostic that aborts partway
-          # is worse than none: an unguarded non-zero status (a `for` whose last
-          # `[ -r ]` test fails, say) truncates the step right before whatever it
-          # was added to capture. This step only runs when the job has already
+          # is worse than none. This step only runs when the job has already
           # failed, so nothing here should ever be fatal.
           set +e
-          echo "=== limits ==="; ulimit -a || true
-          # `free` reads host-wide /proc/meminfo, so it cannot see a cgroup
-          # limit. A run on 2026-09-29 aborted with io_uring_setup ENOMEM while
-          # this reported 11.5 GiB free and 14.9 GiB available -- which rules
-          # host memory out and leaves the accounting that `free` is blind to.
-          echo "=== memory (HOST -- see cgroup below) ==="; free -m || true
-          # io_uring charges ring memory to the memcg on modern kernels, so a
-          # cgroup limit yields exactly this signature: ENOMEM at setup with the
-          # host showing gigabytes free. `memory.events` and `memory.peak` are
-          # retrospective -- they survive the death of the process that failed,
-          # which `memory.current` alone does not.
-          echo "=== cgroup memory (v2) ==="
-          for f in memory.max memory.high memory.current memory.peak memory.events memory.swap.max; do
-            [ -r "/sys/fs/cgroup/$f" ] && echo "--- $f ---" && cat "/sys/fs/cgroup/$f"
-          done || true
-          echo "=== cgroup memory of this process's own cgroup ==="
-          cg=$(awk -F: '$1=="0"{print $3}' /proc/self/cgroup 2>/dev/null)
-          if [ -n "$cg" ] && [ -d "/sys/fs/cgroup$cg" ]; then
-            for f in memory.max memory.current memory.peak memory.events; do
-              [ -r "/sys/fs/cgroup$cg/$f" ] && echo "--- $cg/$f ---" && cat "/sys/fs/cgroup$cg/$f"
-            done
-          else
-            echo "no cgroup v2 path for self; trying v1"
-            for f in limit_in_bytes usage_in_bytes max_usage_in_bytes failcnt; do
-              [ -r "/sys/fs/cgroup/memory/memory.$f" ] && echo "--- v1 memory.$f ---" && cat "/sys/fs/cgroup/memory/memory.$f"
-            done
-          fi
-          # PSI records memory stall even when nothing was OOM-killed.
+          echo "=== kernel ==="; uname -a
+          echo "=== limits of this step's shell (the test step raised memlock to unlimited) ==="; ulimit -a
+          echo "=== /proc/meminfo ==="; cat /proc/meminfo
+          echo "=== /proc/buddyinfo ==="; cat /proc/buddyinfo
           echo "=== memory pressure (PSI) ==="; cat /proc/pressure/memory 2>/dev/null || echo "no PSI"
-          # io_uring_setup mmaps its rings, so the map-count ceiling is a
-          # candidate ENOMEM source that neither `ulimit -a` nor `free` shows.
-          # NOTE: this records the LIMIT only. The failing process is already
-          # gone by the time this step runs, so its own map count cannot be
-          # recovered here -- if the cgroup numbers come back clean, the next
-          # step is capturing the count in-process on the abort path.
-          echo "=== map count ceiling ==="
-          echo "vm.max_map_count = $(cat /proc/sys/vm/max_map_count 2>/dev/null || echo '?')"
-          echo "this shell's maps  = $(wc -l < /proc/self/maps 2>/dev/null || echo '?')"
-          echo "=== kernel ring buffer (OOM evidence) ==="
-          (sudo dmesg | tail -40) 2>/dev/null || dmesg | tail -40 || true
+          # The job's cgroup and each ancestor: a limit on any of them applies.
+          cg=$(sed -n 's/^0:://p' /proc/self/cgroup)
+          echo "=== cgroup $cg ==="
+          dirs=""; d="$cg"
+          while [ -n "$d" ] && [ "$d" != / ]; do dirs="$dirs /sys/fs/cgroup$d"; d=$(dirname "$d"); done
+          for d in $dirs /sys/fs/cgroup; do
+            for f in "$d"/memory.*; do
+              case "$f" in
+                */memory.stat|*/memory.numa_stat|*/memory.pressure|*/memory.events*|*/memory.max|*/memory.high|*/memory.low|*/memory.min|*/memory.current|*/memory.peak|*/memory.swap.*)
+                  [ -r "$f" ] && echo "--- $f ---" && cat "$f" ;;
+              esac
+            done
+          done
+          echo "=== kernel ring buffer ==="
+          (sudo dmesg | tail -60) 2>/dev/null || true
+          echo "=== samples taken during the tests ==="
+          cat "$RUNNER_TEMP/memsample.log" 2>/dev/null || echo "no samples"
       # The diagram freshness check shares this job: the claim tests already
       # run under `cargo nextest run`, so the only unique work is the stale-SVG
       # comparison — not worth a dedicated runner.
@@ -250,6 +260,15 @@ jobs:
       # as the tests, because each step starts a new one.
       - run: |
           sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          # Build first, then free 4 MiB blocks before the tests: see the
+          # note on free_blocks in Test.
+          free_blocks() {
+            sync
+            echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
+            echo 1 | sudo tee /proc/sys/vm/compact_memory > /dev/null
+          }
+          cargo nextest run --locked --workspace --profile ci --release --no-run
+          free_blocks
           cargo nextest run --locked --workspace --profile ci --release
           cargo test --locked --workspace --doc --release
       # Resource state for an io_uring ENOMEM. On kernel 6.12 the uring suite
@@ -411,85 +430,105 @@ jobs:
       # as the tests, because each step starts a new one.
       - run: |
           sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          # Build first, then free 4 MiB blocks before the tests: see the
+          # note on free_blocks in Test.
+          free_blocks() {
+            sync
+            echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
+            echo 1 | sudo tee /proc/sys/vm/compact_memory > /dev/null
+          }
+          cargo nextest run --locked --workspace --profile ci --features tls-buffered --no-run
+          free_blocks
           cargo nextest run --locked --workspace --profile ci --features tls-buffered
           cargo test --locked --workspace --doc --features tls-buffered
           cargo nextest run --locked --workspace --profile ci --features tls-buffered,force-mio
 
-  test-uring-backend:
-    # The full suite on the portable driver over UringBackend
-    # (`--cfg ringline_uring_backend`). The memory limit is lifted for the
-    # same reason as in Test.
-    name: Test (portable driver on io_uring)
+  test-uring-driver:
+    # The full suite on the io_uring driver (`--cfg ringline_uring_driver`),
+    # deprecated: the default Linux build no longer compiles it.
+    name: Test (io_uring driver)
     runs-on: ubuntu-latest
     env:
-      RUSTFLAGS: --cfg ringline_uring_backend
-      RINGLINE_EXPECT_FIXED_SEND: decided
+      RUSTFLAGS: --cfg ringline_uring_driver
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@cargo-nextest
-      - run: |
+      # io_uring charges ring memory to the user's RLIMIT_MEMLOCK on these
+      # runners (kernel 6.17), summed over every process the user runs. nextest
+      # runs tests as separate processes, so at the runner's 8 MiB limit
+      # io_uring_setup failed with ENOMEM in 10/10 release runs, and in 0/10 at
+      # 64 MiB (#426). Since the default CQ became 65536 entries (#831) each
+      # ring is about 2.5 MiB, so the limit is lifted; memlock_rings,
+      # memlock_limit and memlock_fit set their own. Raised in the same shell
+      # as the tests, because each step starts a new one.
+      # RINGLINE_EXPECT_FIXED_SEND=decided fails `fixed_buffer_sends` when the
+      # fixed-buffer send probe cannot decide, so a probe that stops working
+      # does not leave the feature off unnoticed.
+      - env:
+          RINGLINE_EXPECT_FIXED_SEND: decided
+        run: |
           sudo prlimit --pid $$ --memlock=unlimited:unlimited
-          # Samples for the failure step below, every second: free memory,
-          # free blocks per order, memory PSI and the cgroup's memory.events.
-          cg=$(sed -n 's/^0:://p' /proc/self/cgroup)
-          ( set +e; while :; do
-              echo "$(date +%T.%N | cut -c1-12) $(grep -E '^(MemFree|MemAvailable|Cached):' /proc/meminfo | tr -s ' ' | tr '\n' ' ')"
-              tr -s ' ' < /proc/buddyinfo
-              echo "psi $(head -1 /proc/pressure/memory 2>/dev/null) events $(tr '\n' ' ' < "/sys/fs/cgroup$cg/memory.events" 2>/dev/null)"
-              sleep 1
-            done ) > "$RUNNER_TEMP/memsample.log" 2>&1 &
-          test "$(cargo run --locked -q -p ringline-bench --bin bench-server -- --print-backend)" = portable-io_uring
-          # io_uring_setup at CQ 65536 failed with ENOMEM after a build, with page
-          # cache occupying the memory free 4 MiB blocks would come from. Each selection is
-          # built first, then the page cache is written back and dropped and
-          # memory compacted, so the tests start with those blocks free.
-          # Evidence: experiments/uring-backend-enomem-dropcache.toml.
-          free_blocks() {
-            sync
-            echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
-            echo 1 | sudo tee /proc/sys/vm/compact_memory > /dev/null
-            grep Normal /proc/buddyinfo || cat /proc/buddyinfo
-          }
-          cargo nextest run --locked --workspace --profile ci --no-run
-          free_blocks
+          test "$(cargo run --locked -q -p ringline-bench --bin bench-server -- --print-backend)" = io_uring
           cargo nextest run --locked --workspace --profile ci
           cargo test --locked --workspace --doc
-          cargo nextest run --locked -p ringline --profile ci --no-run
-          free_blocks
+          # Without `unstable-accept`: see the note in the clippy job.
           cargo nextest run --locked -p ringline --profile ci
-      # Resource state for an io_uring ENOMEM, as in Test, with the kernel,
-      # meminfo, buddyinfo and the cgroup's memory files. It also prints the
-      # samples the step above records while the builds and tests run: a reading
-      # taken here shows memory after the tests have exited.
+          cargo test --locked -p ringline --doc
+      # Resource state for an io_uring ENOMEM. On kernel 6.12 the uring suite
+      # passes with RLIMIT_MEMLOCK at 8 KiB, so rings are not charged there; on
+      # the 6.17 runners they are (#426), which is why the step above raises it.
+      # Capture the rest in case another source turns up.
       - name: Resource state (on failure)
         if: failure()
         run: |
-          # Nothing here may be fatal: see the same step in Test.
+          # GitHub runs this with `bash -e`, and a diagnostic that aborts partway
+          # is worse than none: an unguarded non-zero status (a `for` whose last
+          # `[ -r ]` test fails, say) truncates the step right before whatever it
+          # was added to capture. This step only runs when the job has already
+          # failed, so nothing here should ever be fatal.
           set +e
-          echo "=== kernel ==="; uname -a
-          echo "=== limits of this step's shell (the test step raised memlock to unlimited) ==="; ulimit -a
-          echo "=== /proc/meminfo ==="; cat /proc/meminfo
-          echo "=== /proc/buddyinfo ==="; cat /proc/buddyinfo
-          echo "=== memory pressure (PSI) ==="; cat /proc/pressure/memory 2>/dev/null || echo "no PSI"
-          # The job's cgroup and each ancestor: a limit on any of them applies.
-          cg=$(sed -n 's/^0:://p' /proc/self/cgroup)
-          echo "=== cgroup $cg ==="
-          dirs=""; d="$cg"
-          while [ -n "$d" ] && [ "$d" != / ]; do dirs="$dirs /sys/fs/cgroup$d"; d=$(dirname "$d"); done
-          for d in $dirs /sys/fs/cgroup; do
-            for f in "$d"/memory.*; do
-              case "$f" in
-                */memory.stat|*/memory.numa_stat|*/memory.pressure|*/memory.events*|*/memory.max|*/memory.high|*/memory.low|*/memory.min|*/memory.current|*/memory.peak|*/memory.swap.*)
-                  [ -r "$f" ] && echo "--- $f ---" && cat "$f" ;;
-              esac
+          echo "=== limits ==="; ulimit -a || true
+          # `free` reads host-wide /proc/meminfo, so it cannot see a cgroup
+          # limit. A run on 2026-09-29 aborted with io_uring_setup ENOMEM while
+          # this reported 11.5 GiB free and 14.9 GiB available -- which rules
+          # host memory out and leaves the accounting that `free` is blind to.
+          echo "=== memory (HOST -- see cgroup below) ==="; free -m || true
+          # io_uring charges ring memory to the memcg on modern kernels, so a
+          # cgroup limit yields exactly this signature: ENOMEM at setup with the
+          # host showing gigabytes free. `memory.events` and `memory.peak` are
+          # retrospective -- they survive the death of the process that failed,
+          # which `memory.current` alone does not.
+          echo "=== cgroup memory (v2) ==="
+          for f in memory.max memory.high memory.current memory.peak memory.events memory.swap.max; do
+            [ -r "/sys/fs/cgroup/$f" ] && echo "--- $f ---" && cat "/sys/fs/cgroup/$f"
+          done || true
+          echo "=== cgroup memory of this process's own cgroup ==="
+          cg=$(awk -F: '$1=="0"{print $3}' /proc/self/cgroup 2>/dev/null)
+          if [ -n "$cg" ] && [ -d "/sys/fs/cgroup$cg" ]; then
+            for f in memory.max memory.current memory.peak memory.events; do
+              [ -r "/sys/fs/cgroup$cg/$f" ] && echo "--- $cg/$f ---" && cat "/sys/fs/cgroup$cg/$f"
             done
-          done
-          echo "=== kernel ring buffer ==="
-          (sudo dmesg | tail -60) 2>/dev/null || true
-          echo "=== samples taken during the tests ==="
-          cat "$RUNNER_TEMP/memsample.log" 2>/dev/null || echo "no samples"
+          else
+            echo "no cgroup v2 path for self; trying v1"
+            for f in limit_in_bytes usage_in_bytes max_usage_in_bytes failcnt; do
+              [ -r "/sys/fs/cgroup/memory/memory.$f" ] && echo "--- v1 memory.$f ---" && cat "/sys/fs/cgroup/memory/memory.$f"
+            done
+          fi
+          # PSI records memory stall even when nothing was OOM-killed.
+          echo "=== memory pressure (PSI) ==="; cat /proc/pressure/memory 2>/dev/null || echo "no PSI"
+          # io_uring_setup mmaps its rings, so the map-count ceiling is a
+          # candidate ENOMEM source that neither `ulimit -a` nor `free` shows.
+          # NOTE: this records the LIMIT only. The failing process is already
+          # gone by the time this step runs, so its own map count cannot be
+          # recovered here -- if the cgroup numbers come back clean, the next
+          # step is capturing the count in-process on the abort path.
+          echo "=== map count ceiling ==="
+          echo "vm.max_map_count = $(cat /proc/sys/vm/max_map_count 2>/dev/null || echo '?')"
+          echo "this shell's maps  = $(wc -l < /proc/self/maps 2>/dev/null || echo '?')"
+          echo "=== kernel ring buffer (OOM evidence) ==="
+          (sudo dmesg | tail -40) 2>/dev/null || dmesg | tail -40 || true
 
   test-macos:
     name: Test (macOS)

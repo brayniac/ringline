@@ -77,7 +77,7 @@ tokio-uring-arm = ["dep:tokio-uring"]
 
 [lints.rust.unexpected_cfgs]
 level = "warn"
-check-cfg = ["cfg(has_io_uring)", "cfg(uring_engine_only)", "cfg(ringline_uring_backend)"]
+check-cfg = ["cfg(has_io_uring)", "cfg(uring_engine_only)", "cfg(ringline_uring_backend)", "cfg(ringline_uring_driver)"]
 
 [dependencies]
 # `bench-server --accept-mode` drives the unstable accept API. This

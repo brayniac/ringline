@@ -164,7 +164,7 @@ async fn fill_and_abort(conn: &mut Connection, seen: &mut Seen) {
     seen.late_admitted = Some(kind(conn.send_admitted(b"late").await));
 }
 
-/// On io_uring (including `ringline_uring_backend`): a zero-copy send the peer
+/// On io_uring (including `uring_engine_only`): a zero-copy send the peer
 /// will not take in full.
 #[cfg(any(has_io_uring, uring_engine_only))]
 fn fill(conn: &mut Connection) {
@@ -242,7 +242,7 @@ fn wait_for_seen() -> Seen {
 }
 
 /// The aborted connection's peer reads a reset, its sends fail with
-/// `ConnectionAborted`, and on io_uring (including `ringline_uring_backend`)
+/// `ConnectionAborted`, and on io_uring (including `uring_engine_only`)
 /// its zero-copy send's buffer is released within 100 ms of the abort although
 /// the older idle connection's hangup poll is still pending.
 #[test]

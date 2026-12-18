@@ -1,6 +1,6 @@
 //! `set_max_pacing_rate` end to end on io_uring (through
 //! `IORING_OP_FIXED_FD_INSTALL` on the io_uring driver, and through the
-//! socket's raw descriptor on the `ringline_uring_backend` build) on whatever
+//! socket's raw descriptor on the `uring_engine_only` build) on whatever
 //! kernel runs the tests.
 
 #![allow(clippy::manual_async_fn)]

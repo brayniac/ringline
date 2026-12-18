@@ -46,7 +46,7 @@ impl ringline::SendGuard for VecGuard {
     }
 }
 
-/// On io_uring (including `ringline_uring_backend`): a zero-copy send the peer
+/// On io_uring (including `uring_engine_only`): a zero-copy send the peer
 /// will not take in full.
 #[cfg(any(has_io_uring, uring_engine_only))]
 fn fill(conn: &mut Connection) {

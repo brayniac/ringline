@@ -1,7 +1,8 @@
 //! ringline — async I/O runtime with io_uring and mio backends.
 //!
 //! ringline is a thread-per-core I/O framework with two compile-time
-//! selectable backends: io_uring (Linux, default) and mio (cross-platform).
+//! selectable backends: io_uring (Linux 6.8+, default) and mio
+//! (cross-platform).
 //! It provides an async/await API ([`AsyncEventHandler`]) on a single-threaded
 //! executor with no work-stealing.
 //!
@@ -128,23 +129,32 @@
 //! The backend is selected at build time by `build.rs`: a Linux host whose
 //! kernel is 6.8+ gets the io_uring backend, everything else gets mio.
 //!
-//! io_uring backend: Linux 6.8+. Its driver, the io_uring driver, requires
+//! io_uring backend: Linux 6.8+. Launch fails with [`Error::RingSetup`] when
+//! the running kernel is older than 6.8, or when the kernel or a seccomp
+//! profile refuses `io_uring_setup(2)`, naming the cause (for example the
+//! `kernel.io_uring_disabled` sysctl). By default it runs the portable driver
+//! on io_uring, through the completion backend `UringBackend`; this
+//! documentation calls that build the `uring_engine_only` build, after the
+//! cfg `build.rs` emits for it. [`backend`] returns `Backend::IoUring`.
+//!
+//! On a Linux 6.8+ host, `RUSTFLAGS="--cfg ringline_uring_driver"` builds the
+//! io_uring driver, the default Linux build through 0.6, in place of
+//! the portable driver. It is deprecated and will be removed in a later
+//! release. [`backend`] returns `Backend::IoUring` for it too. It requires
 //! io_uring with multishot recv, ring-provided buffers, SendMsgZc, fixed file
-//! table support, setsockopt on a fixed file, and fixed-fd install. Launch
-//! fails with [`Error::RingSetup`] when the running kernel is older than 6.8,
-//! or when the kernel or a seccomp profile refuses `io_uring_setup(2)`, naming
-//! the cause (for example the `kernel.io_uring_disabled` sysctl).
+//! table support, setsockopt on a fixed file, and fixed-fd install. Merged
+//! accept and per-worker accept steering (`unstable-accept`) take effect only
+//! on it: the `uring_engine_only` build accepts and ignores them.
+//! `--cfg ringline_uring_backend`, which selected the portable driver on
+//! io_uring when that build was opt-in, is accepted and has no effect.
 //!
-//! mio backend (the portable driver): works on Linux and macOS; forced on Linux
-//! with the `force-mio` cargo feature (`--features ringline/force-mio` from a
-//! dependent crate). NVMe passthrough and zero-copy sends are not available.
-//! Filesystem and direct I/O operations run on a dedicated thread pool.
+//! mio backend (the portable driver on mio): works on Linux and macOS; forced
+//! on Linux with the `force-mio` cargo feature (`--features ringline/force-mio`
+//! from a dependent crate). NVMe passthrough and zero-copy sends are not
+//! available. Filesystem and direct I/O operations run on a dedicated thread
+//! pool.
 //!
-//! The portable driver on io_uring: an opt-in, experimental build. On a
-//! Linux 6.8+ host, `RUSTFLAGS="--cfg ringline_uring_backend"` builds the
-//! portable driver on io_uring in place of mio, and does not compile the
-//! io_uring driver. [`backend`] then returns
-//! `Backend::PortableIoUring`. Plaintext zero-copy sends
+//! In the `uring_engine_only` build, plaintext zero-copy sends
 //! ([`SendHalf::send_parts`], [`AsyncSendBuilder::build`],
 //! [`AsyncSendBuilder::submit_batch`],
 //! [`AsyncSendBuilder::submit_batch_admitted`],
@@ -209,14 +219,15 @@
 //! Ringkern kernel built with its `ring2` and `nvme` features to link.
 //!
 //! In this crate's documentation, "on io_uring", "the io_uring backend" and
-//! "io_uring only" mean the io_uring driver, the default Linux build; a
-//! statement made for it says nothing about the `ringline_uring_backend`
-//! build. "On mio" and "the mio backend" mean the portable driver, in that
-//! build too. A statement that holds only where the portable driver runs on
+//! "io_uring only" mean the io_uring driver (`--cfg ringline_uring_driver`);
+//! a statement made for it says nothing about the `uring_engine_only` build,
+//! the default on Linux 6.8+. "On mio" and "the mio backend" mean the
+//! portable driver, in the `uring_engine_only` build too, where it runs on
+//! io_uring. A statement that holds only where the portable driver runs on
 //! mio itself (one about mio's readiness polling, or the system calls it
-//! makes) names the `ringline_uring_backend` build as an exception or
-//! describes it separately, and so does a statement that does not hold on
-//! the Ringkern build.
+//! makes) names the `uring_engine_only` build as an exception or describes
+//! it separately, and so does a statement that does not hold on the Ringkern
+//! build.
 
 // A stub-engine build (`RINGLINE_STUB_ENGINE=1`) only checks that the
 // driver compiles without `UringEngine`; nothing reads the operations it
@@ -316,14 +327,12 @@ pub(crate) mod worker;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Backend {
-    /// io_uring backend (Linux 6.8+).
+    /// io_uring backend (Linux 6.8+): the default build, which runs the
+    /// portable driver on io_uring, and the deprecated io_uring driver
+    /// (`--cfg ringline_uring_driver`).
     IoUring,
     /// mio backend (cross-platform fallback).
     Mio,
-    /// The portable driver on io_uring: the opt-in build with
-    /// `--cfg ringline_uring_backend` (Linux 6.8+). Experimental.
-    #[cfg(uring_engine_only)]
-    PortableIoUring,
     /// The portable driver on Ringkern's ring2 kernel ring: Hermit with the
     /// `ringkern-backend` feature. Experimental.
     #[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
@@ -335,8 +344,6 @@ impl std::fmt::Display for Backend {
         match self {
             Backend::IoUring => f.write_str("io_uring"),
             Backend::Mio => f.write_str("mio"),
-            #[cfg(uring_engine_only)]
-            Backend::PortableIoUring => f.write_str("portable-io_uring"),
             #[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
             Backend::Ringkern => f.write_str("ringkern"),
         }
@@ -345,13 +352,9 @@ impl std::fmt::Display for Backend {
 
 /// Returns the I/O backend selected at compile time.
 pub fn backend() -> Backend {
-    #[cfg(has_io_uring)]
+    #[cfg(any(has_io_uring, uring_engine_only))]
     {
         Backend::IoUring
-    }
-    #[cfg(uring_engine_only)]
-    {
-        Backend::PortableIoUring
     }
     #[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
     {
@@ -425,7 +428,7 @@ pub enum Capability {
 pub fn supports(cap: Capability) -> bool {
     match cap {
         // Supported on the io_uring driver and on the portable driver running
-        // on `UringBackend` (`--cfg ringline_uring_backend`), both of which
+        // on `UringBackend` (`uring_engine_only`), both of which
         // use per-socket provided buffer rings with multishot `RECVMSG` and
         // copy-pool-backed asynchronous UDP send slots. On `MioBackend`, UDP
         // sends are synchronous and receives read into an owned 64 KiB buffer;

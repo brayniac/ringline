@@ -171,7 +171,7 @@ fn abandoned_opens_free_their_slot_and_fd() {
 // ── io_uring: an abandoned open's file leaves the fixed-file table ──
 
 /// Tests of io_uring's open path (both the io_uring driver and
-/// `ringline_uring_backend`).
+/// `uring_engine_only`).
 #[cfg(any(has_io_uring, uring_engine_only))]
 mod uring {
     use super::*;

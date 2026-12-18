@@ -162,7 +162,7 @@ fixed-size slots.
 on io_uring builds only and not for a process with `CAP_IPC_LOCK`, and counts
 `registered_regions` and, on a kernel that charges them (see
 `ringline/src/memlock.rs`), the ring and provided buffer rings; in a
-`ringline_uring_backend` build launch counts the ring alone
+`uring_engine_only` build launch counts the ring alone
 (`backend/portable/launch.rs`). A region
 registered by another crate is not counted. Making `launch` fail with
 `Error::ResourceLimit` when the fabric region does not fit needs a new

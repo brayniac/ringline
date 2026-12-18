@@ -1796,7 +1796,7 @@ pub(super) mod tests {
 
     /// Runs the contract suite over loopback sockets on the backend its
     /// `setup` function makes: [`MioBackend`] here, and `UringBackend` in
-    /// the `ringline_uring_backend` build. A stream's send buffer and its
+    /// the `uring_engine_only` build. A stream's send buffer and its
     /// peer's receive buffer are [`HARNESS_BUFFER`] (Linux doubles both),
     /// set before the handshake as in [`small_buffered_pair`], so that
     /// [`UNSENDABLE_LEN`] fills them.

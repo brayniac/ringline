@@ -5,7 +5,7 @@
 //! background threads. Each thread executes one blocking call at a time and
 //! sends the result back via a per-worker crossbeam channel + `WakeFd`,
 //! matching the pattern used by [`BlockingPool`](crate::blocking::BlockingPool).
-//! In a `ringline_uring_backend` build, where the portable driver runs on
+//! In a `uring_engine_only` build, where the portable driver runs on
 //! io_uring, all filesystem and direct I/O operations run on the ring
 //! (`DriverCtx::submit_backend_file`, `DriverCtx::submit_backend_fs_meta`) and
 //! no disk-I/O thread pool is started.

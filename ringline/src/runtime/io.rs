@@ -3008,7 +3008,7 @@ impl SendHalf {
     /// close_notify has been queued (by `close()`, a handler return, or a
     /// fatal encrypt error). On io_uring
     /// also `NotConnected` once the connection's Close has been submitted.
-    /// On io_uring and in a `--cfg ringline_uring_backend` build,
+    /// On io_uring and in a `uring_engine_only` build,
     /// `Other` if the send copy
     /// pool cannot admit the whole buffer (retryable once in-flight sends
     /// complete) and `InvalidInput` if the buffer is wider than the entire
@@ -3017,7 +3017,7 @@ impl SendHalf {
     /// record of headroom for a record rustls may have queued ahead of the
     /// data (a key update or an alert), so a message whose ciphertext alone
     /// would exactly fill the pool is refused too. On mio outside a
-    /// `--cfg ringline_uring_backend` build a plaintext or TLS `send` takes
+    /// `uring_engine_only` build a plaintext or TLS `send` takes
     /// no send-pool slot, so it never fails for pool reasons (the bounded
     /// sends, `send_admitted`, `send_backpressured` and
     /// `submit_batch_admitted`, do use pool admission there). On both
@@ -3054,16 +3054,16 @@ impl SendHalf {
     /// [`submit_batch`](AsyncSendBuilder::submit_batch) takes pre-classified
     /// `SendPart`s. Both return a [`SendCompletion`]; dropping it does not
     /// cancel the send. On the mio backend outside a
-    /// `--cfg ringline_uring_backend` build every part is copied: the parts are
+    /// `uring_engine_only` build every part is copied: the parts are
     /// gathered into one buffer, which is copied again into the connection's
     /// queue (two copies), and the number of parts and guards has no limit. A
     /// batch whose parts carry no bytes is rejected with `InvalidInput`.
     /// On an io_uring plaintext connection (including
-    /// `--cfg ringline_uring_backend`) the copy parts of one batch are
+    /// `uring_engine_only`) the copy parts of one batch are
     /// gathered into one send-pool slot, so together they must fit the
     /// `slot_size` given to [`ConfigBuilder::send_pool`](crate::ConfigBuilder::send_pool);
     /// a wider batch is rejected with `InvalidInput`. On io_uring (including
-    /// `--cfg ringline_uring_backend`), `build`,
+    /// `uring_engine_only`), `build`,
     /// `submit_batch` and a plaintext `submit_batch_admitted` take up to 32
     /// parts and 8 guards; more is `InvalidInput`. A TLS
     /// `submit_batch_admitted` batch is gathered into one buffer and has no
@@ -3095,7 +3095,7 @@ impl SendHalf {
     /// (`submit_batch`, `build`) checks this first and sends the
     /// bytes as a copy instead. False on a TLS connection, whose guarded sends
     /// are copied and are not refused at the cap, on a closed connection, and
-    /// on mio outside a `--cfg ringline_uring_backend` build, which has no
+    /// on mio outside a `uring_engine_only` build, which has no
     /// send slab.
     ///
     /// With no worker running on the calling thread (a `Drop` that runs when a
@@ -3107,9 +3107,9 @@ impl SendHalf {
     /// The send-pool slots this connection holds now: slots holding its
     /// data or TLS records that are not yet released, and slots reserved for
     /// its sends and not yet filled. On mio outside a
-    /// `--cfg ringline_uring_backend` build, the pool holds no data: a bounded
+    /// `uring_engine_only` build, the pool holds no data: a bounded
     /// send's reserved slots count, and plain sends take no slot. In a
-    /// `--cfg ringline_uring_backend` build, TLS records, plaintext `send`
+    /// `uring_engine_only` build, TLS records, plaintext `send`
     /// data and plaintext `send_parts` copy parts also hold slots. After the
     /// connection closes, the count covers its sends still in flight until
     /// the next connection on its index takes a slot, and is zero from then
@@ -3222,7 +3222,7 @@ impl SendHalf {
     /// `POLLOUT` if the socket is writable then; otherwise it completes when
     /// the socket becomes writable. On mio it asks the completion backend
     /// whether the socket is writable (a zero-timeout `poll(2)`, or in a
-    /// `ringline_uring_backend` build an io_uring `POLLOUT` poll), and
+    /// `uring_engine_only` build an io_uring `POLLOUT` poll), and
     /// otherwise waits for the connection's next event, or for its queue to
     /// be written, and asks again.
     ///
@@ -3422,7 +3422,7 @@ impl SendHalf {
     /// resolves with `data.len()` once the send completes. As for
     /// [`send`](Self::send), dropping it does not cancel the send.
     ///
-    /// On io_uring, and on mio in a `--cfg ringline_uring_backend` build, if
+    /// On io_uring, and on mio in a `uring_engine_only` build, if
     /// `data` is exactly the connection's whole recv accumulator and the call
     /// is made inside a `with_data`, `with_data_result` or `try_with_data`
     /// closure on this connection, and not inside a reader closure on another
@@ -3435,7 +3435,7 @@ impl SendHalf {
     /// TLS connection is always encrypted into the send pool; a detached
     /// accumulator is first gathered into a temporary buffer.
     ///
-    /// On io_uring, and on mio in a `ringline_uring_backend` build, a
+    /// On io_uring, and on mio in a `uring_engine_only` build, a
     /// connection holding
     /// [`forward_hold_cap`](crate::ConfigBuilder::forward_hold_cap) send slab
     /// entries while the worker's slab is over half used stops receiving until
@@ -3453,7 +3453,7 @@ impl SendHalf {
     /// slot now holds another. Otherwise the errors of [`send`](Self::send),
     /// and, when the accumulator is detached, `Other` if the zero-copy send
     /// slab is full. On a plaintext connection on io_uring, or on mio in a
-    /// `ringline_uring_backend` build, a forward that
+    /// `uring_engine_only` build, a forward that
     /// detaches the accumulator, at or above `send_zc_threshold`, takes no
     /// send-pool slot and is not refused while a bounded send waits, but is
     /// refused with `Other` while a bounded send on this connection is
@@ -5129,7 +5129,7 @@ impl SendCompletion {
     /// is, admitted and not settled. On io_uring that is a send of the
     /// connection that came back short or with `EAGAIN`, including one
     /// that took no byte; on mio a `Send` or `SendV` of the connection
-    /// that found the socket full, or, except in a `ringline_uring_backend`
+    /// that found the socket full, or, except in a `uring_engine_only`
     /// build, one that was submitted before a backend wait and was still in
     /// flight after it.
     /// Once true it stays true, and it can be read before the send settles.
@@ -6052,13 +6052,13 @@ impl Drop for DiskIoFuture {
 }
 
 /// Close an NVMe device. Returns `Unsupported` on mio (without
-/// `ringline_uring_backend`) and Ringkern.
+/// `uring_engine_only`) and Ringkern.
 ///
 /// The handle is invalid at once, and a command already submitted finishes on
 /// this device. The device's descriptor and fixed-file slot are closed once no
 /// command on it is in flight (via `IORING_OP_CLOSE` on the io_uring driver,
 /// or synchronously when the last in-flight command finishes in a
-/// `ringline_uring_backend` build), and its slot in the device table is
+/// `uring_engine_only` build), and its slot in the device table is
 /// free when that close completes, so until then an open can fail because the
 /// device table is full.
 ///
@@ -6075,8 +6075,8 @@ pub fn close_nvme_device(device: crate::nvme::NvmeDevice) -> io::Result<()> {
 /// Open an NVMe generic character device (`/dev/ng<X>n<Y>`) for passthrough
 /// commands on namespace `nsid`.
 ///
-/// Available on io_uring and in a `ringline_uring_backend` build; on mio
-/// (without `ringline_uring_backend`) and Ringkern this returns `Unsupported`.
+/// Available on io_uring and in a `uring_engine_only` build; on mio
+/// (without `uring_engine_only`) and Ringkern this returns `Unsupported`.
 /// The open runs on the
 /// worker thread, `open(2)`, an Identify Namespace for the logical block
 /// size ([`nvme_lba_size`]) and a synchronous registration of the fd as a
@@ -6104,7 +6104,7 @@ pub fn open_nvme_device(path: &str, nsid: u32) -> io::Result<crate::nvme::NvmeDe
 /// [`nvme_read`] and [`nvme_write`]; [`nvme_flush`] does not need it. The
 /// error carries the cause in its message and kind; a device status from
 /// Identify is not available as [`NvmeStatus`](crate::NvmeStatus). Returns
-/// `Unsupported` on mio (without `ringline_uring_backend`) and Ringkern.
+/// `Unsupported` on mio (without `uring_engine_only`) and Ringkern.
 ///
 /// # Panics
 ///
@@ -6154,7 +6154,7 @@ fn nvme_transfer_len(
 /// transfer's range is not inside the region `buf`'s
 /// [`IoBuf::region`](crate::buf::IoBuf::region) names; the Identify
 /// Namespace error if the LBA size is unknown ([`nvme_lba_size`]); and
-/// `Unsupported` on mio (without `ringline_uring_backend`) and Ringkern.
+/// `Unsupported` on mio (without `uring_engine_only`) and Ringkern.
 ///
 /// # Panics
 ///
@@ -6465,13 +6465,13 @@ impl UdpRecvHalf {
 
     /// Receive the next datagram and invoke `f(payload, peer)` over it.
     ///
-    /// On io_uring and in a `--cfg ringline_uring_backend` build, unlike
+    /// On io_uring and in a `uring_engine_only` build, unlike
     /// [`recv_from()`](Self::recv_from), this call does not copy the payload
     /// into a new `Vec`: the callback runs over the kernel-provided buffer
     /// directly. The buffer is queued for return to the ring when the callback
     /// for its last datagram returns, so a GRO-coalesced buffer holding several
     /// datagrams stays held until then; the worker returns queued buffers once
-    /// per loop pass. On mio outside `ringline_uring_backend`, the backend has
+    /// per loop pass. On mio outside `uring_engine_only`, the backend has
     /// already copied the datagram into a `Vec` (`to_vec()`) when it received
     /// it, and the callback runs over that copy. Either way, any data the
     /// caller wants to keep must be copied out inside `f`.
@@ -6492,8 +6492,8 @@ impl UdpRecvHalf {
     /// receives a third argument: the [`Instant`] the driver first
     /// observed the datagram in user space (captured once at the start of
     /// completion handling on the io_uring backend and in a
-    /// `--cfg ringline_uring_backend` build, or in the `recv_from` poll on mio
-    /// outside `ringline_uring_backend`). Use this to feed protocol drivers that
+    /// `uring_engine_only` build, or in the `recv_from` poll on mio
+    /// outside `uring_engine_only`). Use this to feed protocol drivers that
     /// measure RTT (like quinn-proto's `handle_datagram(now, ...)`)
     /// without including executor wake + task poll latency in the
     /// measurement — that latency would otherwise be charged to the
@@ -6549,9 +6549,9 @@ impl UdpRecvHalf {
     ///
     /// Each invocation of `f` runs over the same buffer
     /// [`with_datagram()`](Self::with_datagram) uses: on io_uring and in a
-    /// `--cfg ringline_uring_backend` build, the kernel-provided buffer, which
+    /// `uring_engine_only` build, the kernel-provided buffer, which
     /// is queued for return after the callback for its last datagram and
-    /// returned once per loop pass; on mio outside `ringline_uring_backend`, a
+    /// returned once per loop pass; on mio outside `uring_engine_only`, a
     /// `Vec` the backend copied the datagram into when it received it.
     pub fn recv_batch<F>(&mut self, max: usize, f: F) -> UdpRecvBatchFuture<'_, F>
     where
@@ -6578,10 +6578,10 @@ impl UdpSendHalf {
     ///
     /// Use this to back off when [`UdpSendHalf::send_to`] returns
     /// [`crate::error::UdpSendError::PoolExhausted`], rather than busy-looping.
-    /// On the io_uring backend and in a `--cfg ringline_uring_backend` build,
+    /// On the io_uring backend and in a `uring_engine_only` build,
     /// the future suspends until a send completion on this socket frees a
     /// socket slot, or any send on the worker, TCP and TLS included, returns a
-    /// pool slot. On mio outside `ringline_uring_backend`, sends are
+    /// pool slot. On mio outside `uring_engine_only`, sends are
     /// synchronous; this future yields to the executor once and then resolves,
     /// so callers can still use it to stay backend-agnostic.
     pub fn send_ready(&mut self) -> UdpSendReadyFuture<'_> {
@@ -6594,22 +6594,22 @@ impl UdpSendHalf {
 
     /// Send a datagram to the given peer (fire-and-forget, copying).
     ///
-    /// On the io_uring backend and in a `--cfg ringline_uring_backend` build,
+    /// On the io_uring backend and in a `uring_engine_only` build,
     /// this copies `data` into the send pool and submits a send SQE; up to
     /// [`udp_send_slots`](crate::ConfigBuilder::udp_send_slots) sends can be in
-    /// flight per socket. On mio outside `ringline_uring_backend`, it is a
+    /// flight per socket. On mio outside `uring_engine_only`, it is a
     /// synchronous non-blocking send, and `WouldBlock` is surfaced as
     /// [`crate::error::UdpSendError::PoolExhausted`] so callers have a single
     /// "try again later" branch on both backends.
     ///
     /// # Errors
     ///
-    /// On mio outside `ringline_uring_backend`, the call returns the error of
+    /// On mio outside `uring_engine_only`, the call returns the error of
     /// its own send, or an ICMP error the kernel has queued on a connected
     /// socket from an earlier datagram (a send to the connected peer is sent
     /// again once after an `ECONNREFUSED`).
     ///
-    /// On the io_uring backend and in a `--cfg ringline_uring_backend` build,
+    /// On the io_uring backend and in a `uring_engine_only` build,
     /// `Ok(())` means the send was submitted. A send that then fails in the
     /// kernel is reported on a later call, and the error is not tied to a
     /// datagram: the socket keeps the first such error since the last report,
@@ -6622,12 +6622,12 @@ impl UdpSendHalf {
     ///
     /// The `ringline/udp` `op=datagrams_sent` metric counts a send once it has
     /// succeeded: at completion on io_uring and in a
-    /// `--cfg ringline_uring_backend` build, at the call on mio outside
-    /// `ringline_uring_backend`.
+    /// `uring_engine_only` build, at the call on mio outside
+    /// `uring_engine_only`.
     ///
     /// # Ordering
     ///
-    /// On the io_uring backend and in a `--cfg ringline_uring_backend` build,
+    /// On the io_uring backend and in a `uring_engine_only` build,
     /// datagrams sent on one socket can leave, and arrive, in a different
     /// order from the calls while the socket's send buffer is full: sends in
     /// flight at once are not ordered with each other. On a loopback interface
@@ -6635,12 +6635,12 @@ impl UdpSendHalf {
     /// later one (release build, Linux 6.12 and 7.1), and 15% to 32% with the
     /// sender and receiver on one CPU. A send to the connected peer that is
     /// sent again after an `ECONNREFUSED` can also arrive after later sends.
-    /// On mio outside `ringline_uring_backend`, sends happen during the call,
+    /// On mio outside `uring_engine_only`, sends happen during the call,
     /// in call order.
     ///
     /// With [`udp_send_slots`](crate::ConfigBuilder::udp_send_slots) set to 1,
     /// a socket's sends leave in call order on io_uring and in a
-    /// `--cfg ringline_uring_backend` build: the next send is submitted only
+    /// `uring_engine_only` build: the next send is submitted only
     /// after the previous one completes, so `send_to` returns
     /// [`PoolExhausted`](crate::error::UdpSendError::PoolExhausted) until then.
     /// In a loopback test of one task sending 1,200-byte datagrams
@@ -6655,10 +6655,10 @@ impl UdpSendHalf {
 
     /// Take the socket's pending send error, clearing it.
     ///
-    /// On the io_uring backend and in a `--cfg ringline_uring_backend` build,
+    /// On the io_uring backend and in a `uring_engine_only` build,
     /// this is the first error a send on this socket completed with since the
     /// last report, which the next [`send_to`](Self::send_to) would otherwise
-    /// return. On mio outside `ringline_uring_backend`, where sends return
+    /// return. On mio outside `uring_engine_only`, where sends return
     /// their own errors, it reads and clears the socket's `SO_ERROR`, such as
     /// an ICMP error queued on a connected socket; the worker's receive on the
     /// socket usually takes such an error first, so there this usually returns
@@ -6676,39 +6676,39 @@ impl UdpSendHalf {
     /// at every `segment_size` boundary and sends a smaller trailing
     /// packet for any remainder.
     ///
-    /// On the io_uring backend and in a `--cfg ringline_uring_backend` build,
+    /// On the io_uring backend and in a `uring_engine_only` build,
     /// this attaches the cmsg to the existing per-slot `msghdr` and submits
     /// one SQE — at high packet rates this is several times faster than
-    /// calling `send_to` per datagram. On mio outside `ringline_uring_backend`
+    /// calling `send_to` per datagram. On mio outside `uring_engine_only`
     /// (which doesn't have a built-in place to bolt on cmsgs), this falls back
     /// to calling the underlying `send_to` once per `segment_size` chunk,
     /// without the syscall savings. The two paths differ in these ways: mio
-    /// outside `ringline_uring_backend` has no limit on the total length, sends
+    /// outside `uring_engine_only` has no limit on the total length, sends
     /// chunk by chunk and returns at the first failure with the earlier chunks
     /// already sent (so a retry after `PoolExhausted` sends those chunks
-    /// again), whereas io_uring and `ringline_uring_backend` refuse a send
+    /// again), whereas io_uring and `uring_engine_only` refuse a send
     /// before sending any of it. `DATAGRAMS_SENT` moves once per chunk sent on
-    /// mio outside `ringline_uring_backend`, and once per GSO send that
+    /// mio outside `uring_engine_only`, and once per GSO send that
     /// completes without error on io_uring and in a
-    /// `--cfg ringline_uring_backend` build.
+    /// `uring_engine_only` build.
     ///
     /// Errors:
-    /// - `Io(InvalidInput)` on io_uring and in a `--cfg ringline_uring_backend`
+    /// - `Io(InvalidInput)` on io_uring and in a `uring_engine_only`
     ///   build if `data` is too large for the send pool slot, and on every
     ///   backend if `segment_size` is zero or larger than `data`.
     /// - `PoolExhausted` if no free slot is currently available (on mio outside
-    ///   `ringline_uring_backend`, if a chunk's send would block) — wait on
+    ///   `uring_engine_only`, if a chunk's send would block) — wait on
     ///   [`send_ready`](Self::send_ready) and retry.
-    /// - On io_uring and in a `--cfg ringline_uring_backend` build,
+    /// - On io_uring and in a `uring_engine_only` build,
     ///   `SubmissionQueueFull` if the ring refuses the send.
-    /// - On mio outside `ringline_uring_backend`, the `Io` error of a chunk's
+    /// - On mio outside `uring_engine_only`, the `Io` error of a chunk's
     ///   send, as `send_to` describes.
-    /// - On io_uring and in a `--cfg ringline_uring_backend` build,
+    /// - On io_uring and in a `uring_engine_only` build,
     ///   `Io(EMSGSIZE)` if `data` is longer than one UDP datagram can carry,
     ///   and an earlier send's error, as [`send_to`](Self::send_to) describes.
     ///
     /// Sends on one socket are not ordered on io_uring or in a
-    /// `--cfg ringline_uring_backend` build while its send buffer is full; see
+    /// `uring_engine_only` build while its send buffer is full; see
     /// the Ordering section of [`send_to`](Self::send_to).
     pub fn send_to_gso(
         &self,
@@ -6777,9 +6777,9 @@ impl Future for UdpRecvFuture<'_> {
 /// Future returned by [`UdpRecvHalf::with_datagram()`].
 ///
 /// The callback is invoked over a borrowed slice into the kernel-provided
-/// buffer (io_uring and `--cfg ringline_uring_backend`), which makes it a
+/// buffer (io_uring and `uring_engine_only`), which makes it a
 /// zero-copy alternative to [`UdpRecvHalf::recv_from()`], or, on mio outside
-/// `ringline_uring_backend`, the `Vec` the backend copied the datagram into
+/// `uring_engine_only`, the `Vec` the backend copied the datagram into
 /// when it received it. When backed by a provided buffer ring, the buffer is
 /// queued for return to the ring when the callback for its last datagram
 /// returns.
@@ -6840,7 +6840,7 @@ struct ReleaseUdpBuf<'a> {
     driver: &'a mut ActiveDriver,
     udp_index: u32,
     /// `None` when the entry goes back on the queue, and on mio outside
-    /// `ringline_uring_backend`.
+    /// `uring_engine_only`.
     bid: Option<u16>,
 }
 
@@ -6990,7 +6990,7 @@ where
 
 /// Future returned by [`UdpSendHalf::send_ready()`].
 pub struct UdpSendReadyFuture<'a> {
-    /// Mio outside `ringline_uring_backend`: whether this future has yielded
+    /// Mio outside `uring_engine_only`: whether this future has yielded
     /// once (cooperative backoff).
     yielded: bool,
     udp_index: u32,

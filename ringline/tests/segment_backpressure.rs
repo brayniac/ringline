@@ -6,7 +6,7 @@
 //! nothing off the socket.
 //!
 //! The tests that need a `forward_recv_buf` to stop receiving at
-//! `forward_hold_cap` run on io_uring and in the `ringline_uring_backend`
+//! `forward_hold_cap` run on io_uring and in the `uring_engine_only`
 //! build only: on mio otherwise a `forward_recv_buf` is a copy send, and no
 //! cap holds its connection's receive, so a peer that does not read the
 //! replies never stalls.
@@ -362,7 +362,7 @@ fn a_lone_peer_can_write_a_batch_before_reading() {
 }
 
 /// A peer that writes 32 MiB and starts reading 200 ms later gets every byte
-/// back. On io_uring, and in the `ringline_uring_backend` build, the receive
+/// back. On io_uring, and in the `uring_engine_only` build, the receive
 /// held at `forward_hold_cap` resumes; on mio otherwise nothing holds it.
 #[test]
 fn a_held_forward_recv_buf_resumes_when_its_peer_reads() {

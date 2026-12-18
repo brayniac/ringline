@@ -314,7 +314,7 @@ impl<'a> DriverCtx<'a> {
 
     /// Submit an NVMe read command.
     ///
-    /// On `UringBackend` (`--cfg ringline_uring_backend`), submits
+    /// On `UringBackend` (`uring_engine_only`), submits
     /// `IORING_OP_URING_CMD` (with `IORING_URING_CMD_FIXED` when `region`
     /// names a registered region); on other portable backends, returns
     /// `Unsupported`.
@@ -370,7 +370,7 @@ impl<'a> DriverCtx<'a> {
 
     /// Submit an NVMe write command.
     ///
-    /// On `UringBackend` (`--cfg ringline_uring_backend`), submits
+    /// On `UringBackend` (`uring_engine_only`), submits
     /// `IORING_OP_URING_CMD` (with `IORING_URING_CMD_FIXED` when `region`
     /// names a registered region); on other portable backends, returns
     /// `Unsupported`.
@@ -1492,7 +1492,7 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
     /// bounded sends identically on both backends
     /// (`docs/mio-bounded-send-design.md`, "What a bounded send is on mio",
     /// records the decision and the alternatives). In a
-    /// `ringline_uring_backend` build (`uring_engine_only`), TLS sends seal
+    /// `uring_engine_only` build, TLS sends seal
     /// directly into `SendCopyPool` slots through `send_inner`, and a
     /// plaintext `send` copies into slots there too (`send_plain_pool`),
     /// while a plaintext bounded send still holds an unfilled permit over a
@@ -2072,7 +2072,7 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
     // fs files and direct I/O files run the same code, each kind with its own
     // file table, fd vector and pool bound (`FileKind`).
 
-    /// Open `path` into a slot of `kind`'s table. In a `ringline_uring_backend`
+    /// Open `path` into a slot of `kind`'s table. In a `uring_engine_only`
     /// build this submits `Op::OpenAt` on the worker's ring; otherwise it runs
     /// on the disk I/O pool (setting `F_NOCACHE` with `nocache` on macOS and
     /// returning the opened fd in `DiskIoResult::opened`).
@@ -2324,7 +2324,7 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
     }
 
     /// Open `path` for direct I/O (on the worker's ring in a
-    /// `ringline_uring_backend` build, otherwise on the disk I/O pool):
+    /// `uring_engine_only` build, otherwise on the disk I/O pool):
     /// `O_RDWR` and the flags of `options`, with `O_DIRECT` on Linux and
     /// `F_NOCACHE` on macOS.
     ///
@@ -2350,7 +2350,7 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
     }
 
     /// Submit a stat (with `nofollow`, an lstat): `Op::Statx` on the worker's
-    /// ring in a `ringline_uring_backend` build, otherwise `libc::stat` /
+    /// ring in a `uring_engine_only` build, otherwise `libc::stat` /
     /// `libc::lstat` on the disk I/O pool.
     fn fs_stat(
         &mut self,
